@@ -218,15 +218,10 @@ commas between recordings. Channels without a recording have no signal.
 The recording repeats without end. At the seam the receiver loses the frame and
 finds it again; the sound stops for one to two seconds.
 
-The option also changes two things about time:
-
-- The core runs at 341 MHz. The firmware programs the divider of the 1 MHz timer,
-  0x04830140, with 0x154 (80910f48), so this is the real clock. The
-  emulator's usual 166 MHz leaves too little for the AAC decoder while thread 1
-  computes a key, which it does after every start. `METAEMU_CPU_MHZ` overrides it.
-- The native big-number routines of `hle.rs` share the core with the other
-  thread for as long as they would take (`hle_share`). Otherwise thread 0 stands
-  still during each of them, and falls behind the signal.
+The option also sets the core clock to 341 MHz. The firmware programs the divider
+of the 1 MHz timer, 0x04830140, with 0x154 (80910f48), so this is the real clock.
+The emulator's usual 166 MHz leaves too little for the AAC decoder while thread 1
+computes a key, which it does after every start. `METAEMU_CPU_MHZ` overrides it.
 
 ### Radio memory
 

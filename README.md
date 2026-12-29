@@ -99,7 +99,7 @@ the emulator loads the application from the update file directly.
 | Internet radio | works |
 | Podcasts | works |
 | MP3 files from a USB stick (a host folder) | works |
-| DAB | the scan completes but finds nothing, reception is not emulated yet |
+| DAB+ | station scan, text, pictures and sound work from an I/Q recording (`--dab-iq`); playback runs at about a quarter of real time |
 | FM | opens its screen, no reception |
 | Spotify Connect | not tested |
 | Bluetooth | simulated controller and phone only, the host's adapter is not used |
@@ -131,6 +131,10 @@ metaemu-cli --realtime run-fs2340 <file.isu.bin> \
   invented MAC address.
 - Wait until Wi-Fi is connected before opening Internet radio, about 20 seconds
   after the start.
+- `--dab-iq FILE` is what the DAB receiver hears: unsigned 8-bit I/Q at 2.048 Msps, as
+  from `rtl_sdr -f 223936000 -s 2048000 12A-223936kHz.cu8`. It can be given once per
+  channel. For the GUI set `METAEMU_DAB_IQ=FILE`. The receiver's coprocessor code is
+  replaced natively; the rest, sound decoding included, is the firmware.
 - Use `--realtime` for live streams on the command line. Without it the emulator
   runs ahead of the station and playback stops to buffer again.
 

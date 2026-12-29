@@ -516,6 +516,15 @@ pub(crate) fn attach_recordings(port: &mut dyn Any, specs: &[String]) -> anyhow:
     Ok(())
 }
 
+impl Fs2340RadioPort {
+    /// Keep hearing the recordings after a reset.
+    pub(crate) fn keep_recordings(&mut self, old: &mut Self) {
+        if let Some(old) = &mut old.radio.lock().unwrap().reception {
+            self.radio.lock().unwrap().reception.get_or_insert_default().receiver.keep_recordings(&mut old.receiver);
+        }
+    }
+}
+
 impl Peripheral for Fs2340RadioPort {
     fn read32(&mut self, address: u32) -> Result<u32, String> {
         let radio = self.radio.lock().unwrap();

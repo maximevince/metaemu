@@ -211,6 +211,9 @@ pub(crate) struct Receiver {
 impl Receiver {
     pub(crate) fn add(&mut self, recording: Recording) { self.recordings.push(recording); }
 
+    /// Take the recordings of the receiver before a reset.
+    pub(crate) fn keep_recordings(&mut self, old: &mut Self) { self.recordings = std::mem::take(&mut old.recordings); }
+
     /// Follow the tuner. False if no recording holds the tuned channel.
     pub(crate) fn tune(&mut self, tuning: Tuning) -> bool {
         // Neighbouring channels are 1.7 MHz apart.
