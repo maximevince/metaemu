@@ -298,4 +298,4 @@ See `EMULATOR_STATUS.md` for the current status.
 - [ ] Complete instruction semantics and validation for META
 - [ ] Implement an ELF loader for homebrew firmware
 - [ ] Validate OLED and input behavior on real hardware
-- [ ] Add a GDB stub
+- [x] Add a GDB stub (`--gdb`, see `docs/GDB.md`)
