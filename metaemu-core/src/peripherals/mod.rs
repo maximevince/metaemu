@@ -40,6 +40,7 @@ pub(crate) mod fs2340_reset_bank;
 pub(crate) mod fs2340_serial;
 pub(crate) mod fs2340_panel;
 pub(crate) mod fs2340_dma;
+pub(crate) mod fs2340_audio;
 mod debug_uart;
 mod fsfs;
 mod usb;
