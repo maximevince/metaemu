@@ -46,6 +46,8 @@ struct RegMap {
     /// `None`: commands and events use data port 0.
     cmd_port: Option<(u32, usize)>,
     up_ld_cmd: u8,
+    /// I/O functions announced in the CMD5 response.
+    functions: u8,
     dn_ld_cmd: u8,
     ports: usize,
     chip_id: u16,
@@ -57,6 +59,7 @@ static SD87XX: RegMap = RegMap {
     host_int_rsr: 0x01, host_int_mask: 0x02, host_int_status: 0x03,
     rd_bitmap: 0x04, wr_bitmap: 0x06, bitmap_len: 2, rd_len_p0: 0x08,
     card_status: 0x30, fw_status: 0x60, io_port: 0x78,
+    functions: 0, // what the older boards were brought up with
     cmd_port: None, up_ld_cmd: UP_LD, dn_ld_cmd: DN_LD,
     ports: 16, chip_id: 0x8782,
 };
@@ -68,6 +71,7 @@ static SD8977: RegMap = RegMap {
     host_int_rsr: 0x04, host_int_mask: 0x08, host_int_status: 0x0C,
     rd_bitmap: 0x10, wr_bitmap: 0x14, bitmap_len: 4, rd_len_p0: 0x18,
     card_status: 0x5C, fw_status: 0xE8, io_port: 0xE4,
+    functions: 2, // WLAN and Bluetooth
     cmd_port: Some((0x8000, 0xC0)), up_ld_cmd: 1 << 6, dn_ld_cmd: 1 << 7,
     ports: 32, chip_id: 0x8977,
 };
@@ -150,6 +154,7 @@ struct Cmd53Xfer {
 pub struct Sd8782 {
     f0_regs: Vec<u8>,
     f1_regs: Vec<u8>,
+    f2_regs: Vec<u8>,
     /// Packets waiting on each read port (complete SDIO packets).
     ports: [std::collections::VecDeque<Vec<u8>>; MAX_PORTS + 1],
     map: &'static RegMap,
@@ -193,6 +198,7 @@ impl Sd8782 {
         let mut w = Self {
             f0_regs: vec![0; 512],
             f1_regs: vec![0; 256],
+            f2_regs: vec![0; 256],
             ports: std::array::from_fn(|_| Default::default()),
             map,
             next_rd_port: 1,
@@ -230,6 +236,10 @@ impl Sd8782 {
         let io = IO_PORT.to_le_bytes();
         self.f1_regs[self.map.io_port..self.map.io_port + 3].copy_from_slice(&io[..3]);
         self.f1_regs[self.map.wr_bitmap..self.map.wr_bitmap + self.map.bitmap_len].fill(0xFF);
+        // Function 2: Bluetooth, sharing the combo firmware that already runs.
+        self.f2_regs.iter_mut().for_each(|b| *b = 0);
+        self.f2_regs[self.map.fw_status] = FW_READY as u8;
+        self.f2_regs[self.map.fw_status + 1] = (FW_READY >> 8) as u8;
         for q in self.ports.iter_mut() { q.clear(); }
         self.next_rd_port = 1;
         self.associated = false;
@@ -362,6 +372,8 @@ impl Sd8782 {
         let v = match func {
             // CCCR interrupt pending: bit n = function n.
             0 if addr == 0x05 => u8::from(self.interrupt_pending()) << 1,
+            // I/O ready follows I/O enable for every function present.
+            0 if addr == 0x03 => self.f0_regs[3] | self.f0_regs[2] & ((2u8 << self.map.functions) - 2),
             0 => *self.f0_regs.get(addr).unwrap_or(&0),
             1 => {
                 let v = *self.f1_regs.get(addr).unwrap_or(&0xFF);
@@ -372,9 +384,10 @@ impl Sd8782 {
                 }
                 v
             }
+            2 if self.map.functions >= 2 => *self.f2_regs.get(addr).unwrap_or(&0xFF),
             _ => 0xFF,
         };
-        if trace() && func == 1 && addr != self.map.card_status { eprintln!("[{}] F{} read @{:#04x} = {:#04x}", self.map.name, func, addr, v); }
+        if trace() && func >= 1 && addr != self.map.card_status { eprintln!("[{}] F{} read @{:#04x} = {:#04x}", self.map.name, func, addr, v); }
         v
     }
 
@@ -399,6 +412,7 @@ impl Sd8782 {
                 }
                 self.update_irq();
             }
+            2 if addr < self.f2_regs.len() && !(self.map.fw_status..self.map.fw_status + 2).contains(&addr) => self.f2_regs[addr] = val,
             _ => {}
         }
     }
@@ -499,6 +513,8 @@ impl Sd8782 {
     pub fn interrupt_pending(&self) -> bool {
         self.f1_regs[self.map.host_int_status] & self.f1_regs[self.map.host_int_mask] != 0
     }
+
+    pub(crate) fn functions(&self) -> u8 { self.map.functions }
 
     /// Level of the card's interrupt output, gated by the CCCR master and
     /// function-1 interrupt enables.

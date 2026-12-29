@@ -365,9 +365,8 @@ impl DwMmc {
         // [19:8]=I/O OCR, [3]=I/O present, [2:0]=number of I/O functions.
         // The Marvell 88W8782 supports 3.3V (bit 20: 0x00100000).
         // Bits 30:28 hold the function count. The FS2340 driver dispatches card
-        // interrupts to that many functions; the older boards keep the zero they
-        // were brought up with.
-        let functions = u32::from(self.fs2340);
+        // interrupts to that many functions and asserts if function 2 is missing.
+        let functions = self.sdio_dev.as_ref().map_or(0, |d| u32::from(d.functions()));
         let ocr = 0x80FF_8000u32 | functions << 28; // ready + full voltage range
         self.regs[RESP0 / 4] = ocr;
         if self.trace {
