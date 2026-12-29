@@ -10,7 +10,7 @@ use crate::cpu::MetaCpu;
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::{
     fs2340_adc::Fs2340Adc, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
-    Peripheral, SystemIrqController,
+    fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Deserialize)]
 struct Manifest {
     chains: Vec<ChainInfo>,
+    payload_offset: Option<usize>,
+    flash_payload_base: Option<usize>,
+    size: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +105,17 @@ fn fill_ram(memory: &mut Memory, address: u32, size: u32, value: u32) -> Result<
 /// startup thread (`thread` 0 or 1; 0 = entry 0xb1932e40, 1 = entry 0xb2000000).
 /// `thread`: 0 = T0 only, 1 = T1 only, 2 = start both startup threads.
 pub fn load_fs2340_extracted(dir: &Path, chain_index: usize, thread: u8) -> Result<MetaCpu> {
+    load_fs2340_with_flash(dir, chain_index, thread, None, None)
+}
+
+/// Start the application with an optional read-only SPI backing image.
+pub fn load_fs2340_with_flash(
+    dir: &Path,
+    chain_index: usize,
+    thread: u8,
+    update_image: Option<&Path>,
+    flash_dump: Option<&Path>,
+) -> Result<MetaCpu> {
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)
         .context("reading FS2340 manifest.json")?;
     let chain = manifest.chains.get(chain_index)
@@ -116,10 +130,54 @@ pub fn load_fs2340_extracted(dir: &Path, chain_index: usize, thread: u8) -> Resu
     let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
     memory.fs2340 = true;
     add_fs2340_ram(&mut memory);
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 3] = [
+    let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+    let flash = match (update_image, flash_dump) {
+        (Some(path), None) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading FS2340 update {}", path.display()))?;
+            let offset = manifest.payload_offset.context("missing payload offset in FS2340 manifest")?;
+            let base = manifest.flash_payload_base.context("missing flash offset in FS2340 manifest")?;
+            let declared_offset = bytes.get(4..8).map(|field| {
+                u32::from_le_bytes(field.try_into().unwrap()) as usize
+            });
+            if !bytes.starts_with(&[0x76, 0x11, 0, 0])
+                || declared_offset != Some(offset)
+                || manifest.size != Some(bytes.len())
+            {
+                bail!("FS2340 update header or length differs from the extraction manifest");
+            }
+            let payload = bytes.get(offset..).context("FS2340 payload offset is out of range")?;
+            if base > 0x0100_0000 || payload.len() > 0x0100_0000 - base {
+                bail!("FS2340 payload exceeds the 24-bit flash address space");
+            }
+            Some(FlashWindow { base, bytes: payload.to_vec() })
+        }
+        (None, Some(path)) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading FS2340 flash dump {}", path.display()))?;
+            if bytes.is_empty() || bytes.len() > 0x0100_0000 {
+                bail!("FS2340 flash dump must fit in the 24-bit flash address space");
+            }
+            Some(FlashWindow { base: 0, bytes })
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => bail!("select either an FS2340 update image or a flash dump"),
+    };
+    let panel_gpio = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let mut flash_serial = Fs2340Serial::new(0x0201_6500, 92, irq.clone(), flash);
+    flash_serial.attach_panel(panel_gpio.clone());
+    let flash_serial = Arc::new(Mutex::new(flash_serial));
+    let aux_serial = Arc::new(Mutex::new(Fs2340Serial::new(0x0201_5e00, 90, irq.clone(), None)));
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 9] = [
+        Arc::new(Mutex::new(IrqShare(irq.clone()))),
+        Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
+        Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
+        flash_serial,
+        aux_serial,
         Arc::new(Mutex::new(Fs2340Adc::default())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
         Arc::new(Mutex::new(Fs2340ResetBank::default())),
+        Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),
     ];
     for peripheral in peripherals {
         let map = peripheral.lock().unwrap();
@@ -200,7 +258,6 @@ pub fn load_fs2340_extracted(dir: &Path, chain_index: usize, thread: u8) -> Resu
         }
     }
 
-    let irq = Arc::new(Mutex::new(SystemIrqController::new()));
     let mut cpu = MetaCpu::new(memory, irq);
     // The real primary loader applies these records before handing off.
     cpu.apply_fs2340_setup(&setup_writes);
@@ -216,4 +273,11 @@ pub fn load_fs2340_extracted(dir: &Path, chain_index: usize, thread: u8) -> Resu
         println!("[FS2340] starting T{} entry={:#010x} stack={:#010x}", t, entry, stack);
     }
     Ok(cpu)
+}
+
+/// Capture the panel after the firmware has transferred RGB565 pixels.
+pub fn panel_ppm(cpu: &MetaCpu) -> Option<Vec<u8>> {
+    let peripheral = cpu.memory.get_peripheral(0x0201_6500)?;
+    let serial = peripheral.lock().unwrap();
+    serial.as_any().downcast_ref::<Fs2340Serial>()?.panel.as_ref()?.ppm()
 }

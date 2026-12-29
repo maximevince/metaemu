@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub struct SystemIrqController {
     /// Pending external triggers: IRQ n is bit n (128 sources).
     pending: u128,
+    broadcast_triggers: bool,
     /// Level source state, indexed by IRQ number.
     level: u128,
     level_sense: u128,
@@ -35,6 +36,10 @@ pub const IRQ_ST_SELFTEST: u8 = 2;
 impl SystemIrqController {
     pub fn new() -> Self {
         Self { vector: vec![0; 128], ..Default::default() }
+    }
+
+    pub(crate) fn new_fs2340() -> Self {
+        Self { broadcast_triggers: true, ..Self::new() }
     }
 
     /// Get the shared audio output bus (if set)
@@ -117,6 +122,17 @@ impl SystemIrqController {
                 eprintln!("[SYSIRQ] deliver IRQ {} (level={} pending={} trig={} routed={})", irq,
                     (self.level >> irq) & 1 != 0, (self.pending >> irq) & 1 != 0, trig,
                     (self.vector[irq as usize] & 0xF), );
+            }
+            // FS2340 uses shared trigger numbers. Each thread masks the
+            // triggers it owns in TXMASKI.
+            if self.broadcast_triggers {
+                if trig >= 4 {
+                    for thread in threads.iter_mut() {
+                        thread.regs.tr[2] |= 1 << trig;
+                        delivered += 1;
+                    }
+                }
+                continue;
             }
             if !(4..8).contains(&trig) { continue; }
             let thread = (trig - 4) as usize;

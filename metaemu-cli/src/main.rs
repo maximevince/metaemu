@@ -406,6 +406,18 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         extracted: PathBuf,
 
+        /// Original ISU update to map into SPI flash
+        #[arg(long, value_name = "FILE", conflicts_with = "flash_dump")]
+        update_image: Option<PathBuf>,
+
+        /// Full SPI flash dump to attach read-only
+        #[arg(long, value_name = "FILE")]
+        flash_dump: Option<PathBuf>,
+
+        /// Save the firmware's RGB565 panel output as a PPM image
+        #[arg(long, value_name = "FILE")]
+        panel_ppm: Option<PathBuf>,
+
         /// Chain index to load (default 0 = resident application chain)
         #[arg(long, default_value_t = 0)]
         chain: usize,
@@ -440,9 +452,20 @@ fn main() -> anyhow::Result<()> {
         Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs } => {
             run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs)
         }
-        Commands::RunFs2340 { extracted, chain, thread, max_instr, step, breakpoint, dump_regs } => {
-            let cpu = metaemu_core::fs2340::load_fs2340_extracted(&extracted, chain, thread)?;
-            run_machine(cpu, max_instr, step, breakpoint, dump_regs)
+        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+            let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
+                &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
+            )?;
+            let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs)?;
+            if let Some(path) = panel_ppm {
+                if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
+                    std::fs::write(&path, image)?;
+                    println!("[FS2340] panel -> {}", path.display());
+                } else {
+                    println!("[FS2340] the firmware has not sent any panel pixels");
+                }
+            }
+            Ok(())
         }
         Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav } => {
             run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav)
@@ -485,7 +508,7 @@ fn run_ram(
     println!("[BOOT] machine: {} ({})", cfg.id, path.display());
     let map_str = map_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
     let cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
-    run_machine(cpu, max_instr, step, breakpoints, dump_regs)
+    run_machine(cpu, max_instr, step, breakpoints, dump_regs).map(|_| ())
 }
 
 fn run_machine(
@@ -494,7 +517,7 @@ fn run_machine(
     step: bool,
     breakpoints: Vec<u32>,
     dump_regs: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MetaCpu> {
     for bp in breakpoints {
         cpu.add_breakpoint(bp);
         println!("Breakpoint at {:08X}", bp);
@@ -510,7 +533,6 @@ fn run_machine(
     let mut executed = 0u64;
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
-    let mut next_drain = 1_000_000u64;
     loop {
         if max_instr > 0 && executed >= max_instr {
             println!("\nReached max instructions ({})", max_instr);
@@ -563,6 +585,7 @@ fn run_machine(
     print_regs(&cpu);
     println!("Cycles: {}", cpu.cycle_count);
     dump_panel_pbm(&cpu);
+    dump_mem_env(&cpu);
     if std::env::var("METAEMU_ROM_TRACE").is_ok() { eprintln!("{}", cpu.uart_report()); }
     if let Some((pc, log)) = &cpu.pc_write_log {
         eprintln!("writes at {:08x}: {}", pc, log.len());
@@ -570,7 +593,7 @@ fn run_machine(
         for &(n, a, v) in log.iter().take(40) { eprintln!("  +{} insns [{:08x}] <- {:08x}", n - last, a, v); last = n; }
     }
 
-    Ok(())
+    Ok(cpu)
 }
 
 fn run_flash(

@@ -435,6 +435,50 @@ mod rom_soft_float_tests {
     }
 }
 
+#[cfg(test)]
+mod fs2340_cpu_tests {
+    use crate::peripherals::SystemIrqController;
+    use super::*;
+
+    #[test]
+    fn global_gp_registers_are_shared_across_fs2340_threads() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.wr(U_D0, 15, 11).unwrap();
+        cpu.wr(U_D0, 16, 22).unwrap();
+        cpu.wr(U_D1, 31, 33).unwrap();
+        cpu.wr(U_A0, 8, 44).unwrap();
+        cpu.active_thread = 1;
+        assert_eq!(cpu.rd(U_D0, 15), Some(0));
+        assert_eq!(cpu.rd(U_D0, 16), Some(22));
+        assert_eq!(cpu.rd(U_D1, 31), Some(33));
+        assert_eq!(cpu.rd(U_A0, 8), Some(44));
+        cpu.wr(U_D0, 16, 55).unwrap();
+        cpu.active_thread = 0;
+        assert_eq!(cpu.rd(U_D0, 15), Some(11));
+        assert_eq!(cpu.rd(U_D0, 16), Some(55));
+    }
+
+    #[test]
+    fn fs2340_interrupt_kick_reads_report_the_count_and_ack_one() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.wr(U_TR, 3, 2).unwrap();
+        assert!(cpu.kick_write(0x0480_0808, 3));
+        assert_eq!(cpu.rd(U_TR, 2), Some(0x0003_0002));
+        assert_eq!(cpu.rd(U_TR, 6), Some(0x0003_0002));
+        cpu.wr(U_TR, 2, 2).unwrap();
+        assert_eq!(cpu.rd(U_TR, 6), Some(0x0002_0002));
+        cpu.wr(U_TR, 3, 0).unwrap();
+        assert_eq!(cpu.rd(U_TR, 6), Some(0x0002_0000));
+    }
+
+}
+
 /// A METAEMU_CALLWATCH entry that has not returned yet.
 #[derive(Debug, Clone)]
 pub struct PendingCall { pub thread: u8, pub func: u32, pub ret: u32, pub sp: u32, pub args: [u32; 5], pub insn: u64 }
@@ -1126,17 +1170,9 @@ impl MetaCpu {
             }
             None
         }).or_else(|| crate::isa::minim::decode(first, second));
-        let Some((mut core, n)) = decoded else {
+        let Some((core, n)) = decoded else {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
-        // Imagination's QEMU MiniM table can leave bits which the META GP ALU
-        // decoder ignores (bits 1..8 of the non-conditional register form) set.
-        // GNU binutils templates require those bits to be zero; normalize when
-        // that is the only reason the core word does not match a template.
-        if crate::isa::lookup(core).is_none() {
-            let norm = core & !0x1fe;
-            if crate::isa::lookup(norm).is_some() { core = norm; }
-        }
         Ok((core, 4 * n as u32))
     }
 
@@ -1150,9 +1186,22 @@ impl MetaCpu {
     }
 
     // ---------------- register access by (unit, number) ----------------
+    /// These high-numbered GP registers are shared across hardware threads.
+    fn fs2340_global_register(&self, unit: u32, number: usize) -> bool {
+        self.memory.fs2340 && match unit {
+            U_D0 | U_D1 => number >= 16,
+            U_A0 | U_A1 => (8..16).contains(&number),
+            _ => false,
+        }
+    }
+
     fn rd(&self, unit: u32, no: u32) -> Option<u32> {
-        let r = self.active_regs_ref();
         let n = (no & 31) as usize;
+        let r = if self.fs2340_global_register(unit, n) {
+            &self.threads[0].regs
+        } else {
+            self.active_regs_ref()
+        };
         Some(match unit {
             U_D0 => r.d0[n], U_D1 => r.d1[n],
             U_A0 => if n == 16 { r.pc } else { r.a0[n] },
@@ -1166,6 +1215,11 @@ impl MetaCpu {
             // makes `SWAP PC,D1RtP` work as a call (verified on the CRT0 ctor loop).
             U_PC => if n == 0 { r.pc.wrapping_add(self.cur_pc_width) } else { r.pcx },
             U_RD => r.rd_fifo.borrow_mut().pop_front().map(|(lo, _)| lo).unwrap_or(0),
+            U_TR if self.memory.fs2340 => match n & 7 {
+                0 | 4 => (r.tr[0] & r.tr[1] & 0xffff) | (r.kicks << 16),
+                2 | 6 => (((r.tr[2] & r.tr[3]) | (r.tr[2] & 4)) & 0xffff) | (r.kicks_i << 16),
+                k => r.tr[k],
+            },
             U_TR => match n & 7 {
                 4 => r.tr[0] & r.tr[1], // TXPOLL  = TXSTAT  & TXMASK
                 6 => r.tr[2] & r.tr[3], // TXPOLLI = TXSTATI & TXMASKI
@@ -1192,9 +1246,14 @@ impl MetaCpu {
             }
         }
         let n = (no & 31) as usize;
+        let fs2340 = self.memory.fs2340;
         let t = self.active_thread;
         let ic = self.instruction_count;
-        let r = self.active_regs();
+        let r = if self.fs2340_global_register(unit, n) {
+            &mut self.threads[0].regs
+        } else {
+            self.active_regs()
+        };
         match unit {
             U_D0 => r.d0[n] = v, U_D1 => r.d1[n] = v,
             U_A0 => r.a0[n] = v, U_A1 => r.a1[n] = v,
@@ -1208,6 +1267,18 @@ impl MetaCpu {
             U_TR => match n & 7 {
                 // TXSTAT / TXSTATI: write 1 to acknowledge (clear) a trigger.
                 // A kick trigger stays set while further kicks are pending.
+                0 if fs2340 => {
+                    let ack = v & r.tr[1] & 0xffff;
+                    r.tr[0] &= !ack;
+                    if ack & 2 != 0 { r.kicks = r.kicks.saturating_sub(1); }
+                    if r.kicks > 0 { r.tr[0] |= 2; }
+                }
+                2 if fs2340 => {
+                    let ack = v & (r.tr[3] | 4) & 0xffff;
+                    r.tr[2] &= !ack;
+                    if ack & 2 != 0 { r.kicks_i = r.kicks_i.saturating_sub(1); }
+                    if r.kicks_i > 0 { r.tr[2] |= 2; }
+                }
                 0 => { let old = r.kicks; r.tr[0] &= !v; r.kicks = r.kicks.saturating_sub(v & 0xFFFF); if r.kicks > 0 { r.tr[0] |= 2; } { debug!("T{} ack TXSTAT {:#x} kicks {}->{}", t, v, old, r.kicks); } }
                 2 => { r.tr[2] &= !v; if v & 2 != 0 && r.kicks_i > 0 { r.kicks_i -= 1; } if r.kicks_i > 0 { r.tr[2] |= 2; } }
                 4 | 6 => {}
@@ -2572,12 +2643,18 @@ impl MetaCpu {
         if self.dbg_any {
             static TR: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
             if let Some((f, t2)) = *TR.get_or_init(|| std::env::var("METAEMU_TRACE_REGS").ok().and_then(|v| { let p: Vec<&str> = v.split(':').collect(); Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?)) })) {
-                if self.instruction_count >= f && self.instruction_count <= t2 && t == 0 {
+                if self.instruction_count >= f && self.instruction_count <= t2 && (t == 0 || self.memory.fs2340) {
                     let tmpl = self.decode.get(insn);
                     let nm = tmpl.map(|t| t.name).unwrap_or("?");
                     let args = tmpl.map(|t| Self::disasm_args(t, insn, pc)).unwrap_or_default();
                     let r = self.active_regs_ref();
-                    eprintln!("RG {:08x} {:08x} {:6} {:28} | D0 {:08x?} | D1 {:08x?} | acc0 {:x} rd={}", pc, insn, nm, args, &r.d0[..16], &r.d1[..16], r.acc[0][0], r.rd_fifo.borrow().len());
+                    if self.memory.fs2340 {
+                        let d0 = std::array::from_fn::<_, 32, _>(|i| self.rd(U_D0, i as u32).unwrap());
+                        let d1 = std::array::from_fn::<_, 32, _>(|i| self.rd(U_D1, i as u32).unwrap());
+                        eprintln!("RG T{t} {pc:08x} {insn:08x} {nm:6} PCX={:08x} | D0 {:08x?} | D1 {:08x?} | A0 {:08x?} | A1 {:08x?}", r.pcx, d0, d1, &r.a0[..8], &r.a1[..8]);
+                    } else {
+                        eprintln!("RG {:08x} {:08x} {:6} {:28} | D0 {:08x?} | D1 {:08x?} | acc0 {:x} rd={}", pc, insn, nm, args, &r.d0[..16], &r.d1[..16], r.acc[0][0], r.rd_fifo.borrow().len());
+                    }
                 }
             }
         }
