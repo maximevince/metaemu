@@ -429,6 +429,11 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         panel_ppm: Option<PathBuf>,
 
+        /// Also save the panel each time it settles on a new picture, as
+        /// DIR/<emulated milliseconds>.ppm
+        #[arg(long, value_name = "DIR")]
+        panel_dir: Option<PathBuf>,
+
         /// Chain index to load (default 0 = resident application chain)
         #[arg(long, default_value_t = 0)]
         chain: usize,
@@ -479,11 +484,24 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
             )?;
-            let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs)?;
+            if let Some(dir) = &panel_dir { std::fs::create_dir_all(dir)?; }
+            // A picture counts once it is unchanged between two checks: the
+            // firmware redraws in several transfers.
+            let (mut seen, mut saved) = (None, None);
+            let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs, |cpu| {
+                let Some(dir) = &panel_dir else { return Ok(()) };
+                let now = metaemu_core::fs2340::panel_ppm(cpu);
+                if now.is_some() && now == seen && now != saved {
+                    std::fs::write(dir.join(format!("{:07}.ppm", cpu.emulated_us() / 1000)), now.as_ref().unwrap())?;
+                    saved = now.clone();
+                }
+                seen = now;
+                Ok(())
+            })?;
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
                     std::fs::write(&path, image)?;
@@ -535,15 +553,17 @@ fn run_ram(
     println!("[BOOT] machine: {} ({})", cfg.id, path.display());
     let map_str = map_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
     let cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
-    run_machine(cpu, max_instr, step, breakpoints, dump_regs).map(|_| ())
+    run_machine(cpu, max_instr, step, breakpoints, dump_regs, |_| Ok(())).map(|_| ())
 }
 
+/// `on_progress` runs about once per million instructions.
 fn run_machine(
     mut cpu: MetaCpu,
     max_instr: u64,
     step: bool,
     breakpoints: Vec<u32>,
     dump_regs: bool,
+    mut on_progress: impl FnMut(&MetaCpu) -> anyhow::Result<()>,
 ) -> anyhow::Result<MetaCpu> {
     for bp in breakpoints {
         cpu.add_breakpoint(bp);
@@ -604,6 +624,7 @@ fn run_machine(
             status_line(&cpu, executed);
             use std::io::{self, Write};
             io::stdout().flush()?;
+            on_progress(&cpu)?;
         }
     }
 

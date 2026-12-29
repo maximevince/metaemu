@@ -258,11 +258,12 @@ pub fn load_fs2340_with_flash(
         println!("[FS2340] {} panel keys", table.keys.len());
         keytable::set_current(table);
     }
-    // The key scanner's configuration names ladder bits 4 and 17 (volume knob)
-    // and GPIO 0x34 and 0x36 (tuning knob).
-    set_encoder(0, PhaseSrc::Ladder(1, 4), PhaseSrc::Ladder(2, 8), false);
+    // The key scanner's configuration names GPIO 0x34 and 0x36 (navigate knob)
+    // and ladder bits 4 and 17 (volume knob). As on the other radios, encoder 0
+    // navigates and encoder 1 is the volume.
     let [a, b] = KNOB_PINS.map(|(bank, pin)| PhaseSrc::Gpio(bank, pin));
-    set_encoder(1, a, b, false);
+    set_encoder(0, a, b, false);
+    set_encoder(1, PhaseSrc::Ladder(1, 4), PhaseSrc::Ladder(2, 8), false);
 
     let words = startup_words.ok_or_else(|| anyhow!("no type-3 startup record in chain {chain_index}"))?;
     // Record layout (verified against the two startup PCs):
@@ -297,9 +298,20 @@ pub fn load_fs2340_with_flash(
     Ok(cpu)
 }
 
-/// Capture the panel after the firmware has transferred RGB565 pixels.
-pub fn panel_ppm(cpu: &MetaCpu) -> Option<Vec<u8>> {
+/// Size of the picture returned by [`panel_rgb`].
+pub const PANEL_SIZE: (u32, u32) = (320, 240);
+
+/// The panel as RGB888, once the firmware has transferred pixels.
+pub fn panel_rgb(cpu: &MetaCpu) -> Option<Vec<u8>> {
     let peripheral = cpu.memory.get_peripheral(0x0201_6500)?;
     let serial = peripheral.lock().unwrap();
-    serial.as_any().downcast_ref::<Fs2340Serial>()?.panel.as_ref()?.ppm()
+    serial.as_any().downcast_ref::<Fs2340Serial>()?.panel.as_ref()?.rgb()
+}
+
+/// [`panel_rgb`] as a PPM image.
+pub fn panel_ppm(cpu: &MetaCpu) -> Option<Vec<u8>> {
+    let rgb = panel_rgb(cpu)?;
+    let mut ppm = format!("P6\n{} {}\n255\n", PANEL_SIZE.0, PANEL_SIZE.1).into_bytes();
+    ppm.extend_from_slice(&rgb);
+    Some(ppm)
 }

@@ -105,7 +105,7 @@ impl MemRegion {
 pub struct Memory {
     pub regions: BTreeMap<u32, MemRegion>, // base -> region
     /// FS2340 (Venice X) mode: 0xb0xxxxxx-0xbfffffff aliases 0x30xxxxxx-0x3fffffff.
-    pub(crate) fs2340: bool,
+    pub fs2340: bool,
     /// Fast path for RAM: direct slice access
     ram_regions: Vec<(u32, u32, Vec<u8>)>, // (base, size, data)
     /// Index of the last ram_regions entry hit (checked before the scan).

@@ -157,22 +157,27 @@ impl Fs2340Panel {
         }
     }
 
-    pub(crate) fn ppm(&self) -> Option<Vec<u8>> {
+    /// RGB888 picture as the radio shows it: the 240x320 panel is mounted a
+    /// quarter turn, so this is 320x240. `None` until pixels have arrived.
+    pub(crate) fn rgb(&self) -> Option<Vec<u8>> {
         if self.pixel_count == 0 {
             return None;
         }
-        let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-        for &pixel in &self.pixels {
-            let r = ((pixel >> 11) & 31) as u8;
-            let g = ((pixel >> 5) & 63) as u8;
-            let b = (pixel & 31) as u8;
-            ppm.extend_from_slice(&[
-                (r << 3) | (r >> 2),
-                (g << 2) | (g >> 4),
-                (b << 3) | (b >> 2),
-            ]);
+        let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+        for column in (0..WIDTH).rev() {
+            for row in 0..HEIGHT {
+                let pixel = self.pixels[row * WIDTH + column];
+                let r = ((pixel >> 11) & 31) as u8;
+                let g = ((pixel >> 5) & 63) as u8;
+                let b = (pixel & 31) as u8;
+                rgb.extend_from_slice(&[
+                    (r << 3) | (r >> 2),
+                    (g << 2) | (g >> 4),
+                    (b << 3) | (b >> 2),
+                ]);
+            }
         }
-        Some(ppm)
+        Some(rgb)
     }
 }
 
@@ -190,13 +195,15 @@ mod tests {
         panel.transfer(true, &[0, 2, 0, 2]);
         panel.transfer(false, &[0x2c]);
         assert!(panel.enabled);
-        assert!(panel.ppm().is_none());
+        assert!(panel.rgb().is_none());
 
         panel.transfer(true, &[0xf8]);
         panel.transfer(true, &[0x00, 0x07, 0xe0]);
         assert_eq!(panel.pixel_count, 2);
-        let ppm = panel.ppm().unwrap();
-        let offset = b"P6\n240 320\n255\n".len() + (2 * WIDTH + 3) * 3;
-        assert_eq!(&ppm[offset..offset + 6], &[255, 0, 0, 0, 255, 0]);
+        // Panel row 2, columns 3 and 4: picture column 2, counted from the bottom.
+        let rgb = panel.rgb().unwrap();
+        let at = |x: usize, y: usize| &rgb[(y * HEIGHT + x) * 3..][..3];
+        assert_eq!(at(2, WIDTH - 1 - 3), [255, 0, 0]);
+        assert_eq!(at(2, WIDTH - 1 - 4), [0, 255, 0]);
     }
 }
