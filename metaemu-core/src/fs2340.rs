@@ -9,7 +9,7 @@
 use crate::cpu::MetaCpu;
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::{
-    fs2340_adc::Fs2340Adc, dw_mmc::DwMmc, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
+    fs2340_adc::Fs2340Adc, dw_mmc::DwMmc, fs2340_gpio::Fs2340Gpio, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -168,7 +168,10 @@ pub fn load_fs2340_with_flash(
     flash_serial.attach_panel(panel_gpio.clone());
     let flash_serial = Arc::new(Mutex::new(flash_serial));
     let aux_serial = Arc::new(Mutex::new(Fs2340Serial::new(0x0201_5e00, 90, irq.clone(), None)));
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 9] = [
+    let gpio = Arc::new(Mutex::new(Fs2340Gpio::new(irq.clone())));
+    let mut wlan_host = DwMmc::new_fs2340(irq.clone(), gpio.clone());
+    wlan_host.attach_sdio(Sd8782::new_sd8977());
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 10] = [
         Arc::new(Mutex::new(IrqShare(irq.clone()))),
         Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
         Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
@@ -176,7 +179,8 @@ pub fn load_fs2340_with_flash(
         aux_serial,
         Arc::new(Mutex::new(Fs2340Adc::default())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
-        Arc::new(Mutex::new(DwMmc::new_fs2340(irq.clone()))),
+        Arc::new(Mutex::new(wlan_host)),
+        gpio,
         Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),
     ];
     for peripheral in peripherals {

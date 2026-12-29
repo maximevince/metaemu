@@ -35,6 +35,7 @@ mod at45_flash;
 mod adc;
 pub(crate) mod fs2340_adc;
 pub(crate) mod fs2340_startup;
+pub(crate) mod fs2340_gpio;
 pub(crate) mod fs2340_reset_bank;
 pub(crate) mod fs2340_serial;
 pub(crate) mod fs2340_panel;

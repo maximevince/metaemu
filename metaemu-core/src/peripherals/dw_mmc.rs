@@ -36,6 +36,7 @@
 //! METAEMU_TRACE_DW_MMC=1 logs all register accesses and SDIO commands.
 
 use crate::peripherals::Peripheral;
+use crate::peripherals::fs2340_gpio::{Fs2340Gpio, WLAN_IRQ_PIN};
 use crate::peripherals::sd8782::Sd8782;
 
 pub const DW_MMC_BASE: u32 = 0x0206_2000;
@@ -64,6 +65,8 @@ const STATUS: usize = 0x48;
 const _FIFOTH: usize = 0x4C;
 const CDETECT: usize = 0x50;
 const _RSTN: usize = 0x78;
+const TCBCNT: usize = 0x5C; // bytes moved between host and card
+const TBBCNT: usize = 0x60; // bytes moved between bus and FIFO
 const BMOD: usize = 0x80;
 const _PLDMND: usize = 0x84;
 const DBADDR: usize = 0x88;
@@ -174,10 +177,17 @@ pub struct DwMmc {
     /// peripheral's lock: that inverted the MMC/IRQ lock order and froze the
     /// UI under traffic).
     pub net_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// With no card attached, end commands that expect a response with a
-    /// response timeout, as the hardware does. Off by default: the FS2026
-    /// machines rely on the success reply to unmodelled commands.
-    absent_card_times_out: bool,
+    /// FS2340 instance. Enables hardware behaviour its driver depends on and
+    /// that has not been checked against the FS2026 machines: a response
+    /// timeout when no card is fitted, the self-clearing controller reset and
+    /// the transferred-byte counters.
+    fs2340: bool,
+    /// CPU address of bus address 0 as seen by the internal DMA controller.
+    dma_base: u32,
+    /// Size of the last completed data transfer (TCBCNT/TBBCNT).
+    bytes_moved: u32,
+    /// GPIO bank that receives the card interrupt (FS2340).
+    card_irq_gpio: Option<std::sync::Arc<std::sync::Mutex<Fs2340Gpio>>>,
 }
 
 impl DwMmc {
@@ -201,13 +211,17 @@ impl DwMmc {
             dma_write: false,
             cmd_done_pending: false,
             net_pending: Default::default(),
-            absent_card_times_out: false,
+            fs2340: false,
+            dma_base: 0,
+            bytes_moved: 0,
+            card_irq_gpio: None,
         }
     }
 
     /// FS2340 (Venice X) instance: SD host for the WLAN card at 0x02014800.
     pub(crate) fn new_fs2340(
         irq: std::sync::Arc<std::sync::Mutex<crate::peripherals::SystemIrqController>>,
+        gpio: std::sync::Arc<std::sync::Mutex<Fs2340Gpio>>,
     ) -> Self {
         let mut host = Self::new(0x0201_4800);
         host.irq = Some(irq);
@@ -215,7 +229,10 @@ impl DwMmc {
         // peripheral group, which starts at line 64 (the NOR serial port is
         // installed as 28 and arrives on line 92).
         host.irq_num = 64 + 24;
-        host.absent_card_times_out = true;
+        host.fs2340 = true;
+        // Descriptors hold bus addresses: DDR at CPU 0x3xxxxxxx is 0x0xxxxxxx.
+        host.dma_base = 0x3000_0000;
+        host.card_irq_gpio = Some(gpio);
         host
     }
 
@@ -252,6 +269,12 @@ impl DwMmc {
     /// function-1 interrupt is enabled in CCCR 0x04), RINTSTS.SDIO is set;
     /// a driver clear only sticks once the card has dropped the line.
     fn sync_sdio_irq(&mut self) {
+        if let Some(gpio) = &self.card_irq_gpio {
+            // The FS2340 leaves the host's SDIO interrupt masked and uses a pin.
+            let on = self.sdio_dev.as_ref().is_some_and(|d| d.interrupt_output());
+            gpio.lock().unwrap().set_input(WLAN_IRQ_PIN, !on);
+            return;
+        }
         let on = self.sdio_dev.as_ref().is_some_and(|d| d.interrupt_pending());
         if on && self.regs[RINTSTS / 4] & INT_SDIO == 0 {
             if trace_extra() { eprintln!("[MMC] SDIO card interrupt"); }
@@ -299,7 +322,7 @@ impl DwMmc {
             );
         }
 
-        if self.absent_card_times_out && self.sdio_dev.is_none() {
+        if self.fs2340 && self.sdio_dev.is_none() {
             // CMD bit 6 = response expected; nothing on the bus will answer.
             let timeout = if cmd_reg & (1 << 6) != 0 { INT_RTO } else { 0 };
             self.raise_int(INT_CMD_DONE | timeout);
@@ -341,7 +364,11 @@ impl DwMmc {
         // Response R4: [31]=busy (card ready), [30:24]=voltage window,
         // [19:8]=I/O OCR, [3]=I/O present, [2:0]=number of I/O functions.
         // The Marvell 88W8782 supports 3.3V (bit 20: 0x00100000).
-        let ocr = 0x80FF_8000u32; // busy + full voltage range + I/O present + 1 function
+        // Bits 30:28 hold the function count. The FS2340 driver dispatches card
+        // interrupts to that many functions; the older boards keep the zero they
+        // were brought up with.
+        let functions = u32::from(self.fs2340);
+        let ocr = 0x80FF_8000u32 | functions << 28; // ready + full voltage range
         self.regs[RESP0 / 4] = ocr;
         if self.trace {
             eprintln!("[MMC] CMD5 arg={:#010x} -> OCR={:#010x}", arg, ocr);
@@ -424,6 +451,7 @@ impl DwMmc {
         self.data_xfer_active = true;
         self.data_byte_count = total_bytes as u32;
         self.data_bytes_done = 0;
+        self.bytes_moved = 0;
         self.data_write = rw;
 
         if let Some(dev) = self.sdio_dev.as_mut() {
@@ -518,6 +546,7 @@ impl DwMmc {
             }
         }
         self.data_xfer_active = false;
+        self.bytes_moved = self.data_bytes_done;
         self.data_bytes_done = 0;
         self.raise_int(INT_DTO);
         self.sync_sdio_irq();
@@ -542,7 +571,7 @@ impl DwMmc {
             whole.truncate(total);
         }
 
-        let mut desc = self.dbaddr;
+        let mut desc = self.dma_base | self.dbaddr;
         let mut done = 0usize;
         let mut guard = 0u32;
         while done < total && guard < IDMAC_MAX_DESCRIPTORS {
@@ -554,6 +583,7 @@ impl DwMmc {
             if size == 0 {
                 break;
             }
+            let buf = self.dma_base | buf;
             let take = size.min(total - done);
             if self.dma_write {
                 // host->card: feed the RAM buffer into the chip.
@@ -579,7 +609,7 @@ impl DwMmc {
             if last || next == 0 || done >= total {
                 break;
             }
-            desc = next;
+            desc = self.dma_base | next;
         }
 
         if done >= total {
@@ -619,6 +649,7 @@ impl DwMmc {
                 if self.data_xfer_active || self.dma_active { s |= STATUS_DATA_BUSY; }
                 s
             }
+            TCBCNT | TBBCNT if self.fs2340 => self.bytes_moved,
             DBADDR => self.dbaddr,
             IDINTEN => self.idinten,
             IDSTS => self.idsts,
@@ -641,7 +672,7 @@ impl DwMmc {
             CTRL => {
                 // Bits 0 (controller reset, FS2340 polls it), 1 (reset FIFO),
                 // 2 (DMA reset): self-clearing, complete instantly.
-                let v = val & !if self.absent_card_times_out { 0x7 } else { 0x6 };
+                let v = val & !if self.fs2340 { 0x7 } else { 0x6 };
                 if val & 0x2 != 0 { self.fifo.clear(); }
                 self.regs[idx] = v;
             }
@@ -771,7 +802,8 @@ mod tests {
     const FS2340: u32 = 0x0201_4800;
 
     fn fs2340_host() -> DwMmc {
-        DwMmc::new_fs2340(Arc::new(Mutex::new(SystemIrqController::new_fs2340())))
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        DwMmc::new_fs2340(irq.clone(), Arc::new(Mutex::new(Fs2340Gpio::new(irq))))
     }
 
     #[test]

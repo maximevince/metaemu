@@ -27,19 +27,50 @@
 /// Host side of the WiFi interface (same trait as Ethernet).
 pub use crate::peripherals::ksz8851::EthBackend;
 
-// ---- SD87xx function-1 registers (mwifiex `mwifiex_reg_sd87xx`) ----------
-const REG_HOST_INT_RSR: usize = 0x01;
-const REG_HOST_INT_MASK: usize = 0x02;
-const REG_HOST_INT_STATUS: usize = 0x03;
-const REG_RD_BITMAP_L: usize = 0x04;
-const REG_RD_BITMAP_U: usize = 0x05;
-const REG_WR_BITMAP_L: usize = 0x06;
-const REG_WR_BITMAP_U: usize = 0x07;
-const REG_RD_LEN_P0: usize = 0x08; // + 2 * port, little endian
-const REG_CARD_STATUS: usize = 0x30;
-const REG_FW_STATUS_0: usize = 0x60;
-const REG_FW_STATUS_1: usize = 0x61;
-const REG_IO_PORT_0: usize = 0x78;
+/// Function-1 register layout of one chip generation.
+struct RegMap {
+    name: &'static str,
+    host_int_rsr: usize,
+    host_int_mask: usize,
+    host_int_status: usize,
+    /// Read/write port bitmaps, one bit per port, `bitmap_len` bytes each.
+    rd_bitmap: usize,
+    wr_bitmap: usize,
+    bitmap_len: usize,
+    /// Read length of port n at `rd_len_p0 + 2 * n`, little endian.
+    rd_len_p0: usize,
+    card_status: usize,
+    fw_status: usize,
+    io_port: usize,
+    /// Separate command port: CMD53 address bits and packet length register.
+    /// `None`: commands and events use data port 0.
+    cmd_port: Option<(u32, usize)>,
+    up_ld_cmd: u8,
+    dn_ld_cmd: u8,
+    ports: usize,
+    chip_id: u16,
+}
+
+/// 88W8782 (mwifiex `mwifiex_reg_sd87xx`).
+static SD87XX: RegMap = RegMap {
+    name: "SD8782",
+    host_int_rsr: 0x01, host_int_mask: 0x02, host_int_status: 0x03,
+    rd_bitmap: 0x04, wr_bitmap: 0x06, bitmap_len: 2, rd_len_p0: 0x08,
+    card_status: 0x30, fw_status: 0x60, io_port: 0x78,
+    cmd_port: None, up_ld_cmd: UP_LD, dn_ld_cmd: DN_LD,
+    ports: 16, chip_id: 0x8782,
+};
+
+/// 88W8977 (mwifiex `mwifiex_reg_sd8977`), used by the FS2340. The firmware's
+/// driver was traced using 0x04/0x08/0x0c, 0x5c, 0xc4/0xc5, 0xd8/0xd9 and 0xe8/0xe9.
+static SD8977: RegMap = RegMap {
+    name: "SD8977",
+    host_int_rsr: 0x04, host_int_mask: 0x08, host_int_status: 0x0C,
+    rd_bitmap: 0x10, wr_bitmap: 0x14, bitmap_len: 4, rd_len_p0: 0x18,
+    card_status: 0x5C, fw_status: 0xE8, io_port: 0xE4,
+    cmd_port: Some((0x8000, 0xC0)), up_ld_cmd: 1 << 6, dn_ld_cmd: 1 << 7,
+    ports: 32, chip_id: 0x8977,
+};
 
 /// I/O port base published in 0x78..0x7A (CMD53 address of port 0).
 const IO_PORT: u32 = 0x10000;
@@ -55,8 +86,11 @@ const TYPE_DATA: u16 = 0;
 const TYPE_CMD: u16 = 1;
 const TYPE_EVENT: u16 = 3;
 
+/// Queue index of the control port: data port 0 on the 8782, a separate
+/// command port behind the data ports on the 8977.
 const CTRL_PORT: usize = 0;
-const NUM_PORTS: usize = 16;
+const MAX_PORTS: usize = 32;
+const CMD_PORT: usize = MAX_PORTS;
 
 /// Emulated access point.
 const AP_BSSID: [u8; 6] = [0x02, 0x4D, 0x45, 0x4D, 0x55, 0x01];
@@ -117,7 +151,8 @@ pub struct Sd8782 {
     f0_regs: Vec<u8>,
     f1_regs: Vec<u8>,
     /// Packets waiting on each read port (complete SDIO packets).
-    ports: [std::collections::VecDeque<Vec<u8>>; NUM_PORTS],
+    ports: [std::collections::VecDeque<Vec<u8>>; MAX_PORTS + 1],
+    map: &'static RegMap,
     /// Next data read port to use (1..15).
     next_rd_port: usize,
     pub backend: Option<std::sync::Arc<dyn EthBackend>>,
@@ -148,12 +183,18 @@ impl Default for Sd8782 {
 }
 
 impl Sd8782 {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_map(&SD87XX) }
+
+    /// The 88W8977 fitted to the FS2340 radios.
+    pub(crate) fn new_sd8977() -> Self { Self::with_map(&SD8977) }
+
+    fn with_map(map: &'static RegMap) -> Self {
         let ssid = std::env::var("METAEMU_WIFI_SSID").unwrap_or_else(|_| "metaemu".into()).into_bytes();
         let mut w = Self {
-            f0_regs: vec![0; 256],
+            f0_regs: vec![0; 512],
             f1_regs: vec![0; 256],
-            ports: Default::default(),
+            ports: std::array::from_fn(|_| Default::default()),
+            map,
             next_rd_port: 1,
             backend: None,
             irq: SdioIrq::new(),
@@ -183,18 +224,17 @@ impl Sd8782 {
         self.f0_regs[0x08] = 0x13; // SMB | S4MI | LSC... (multi-block)
         // Function 1: firmware already running (no download needed).
         self.f1_regs.iter_mut().for_each(|b| *b = 0);
-        self.f1_regs[REG_CARD_STATUS] = CARD_IO_READY | DN_LD_CARD_RDY | UP_LD_CARD_RDY;
-        self.f1_regs[REG_FW_STATUS_0] = FW_READY as u8;
-        self.f1_regs[REG_FW_STATUS_1] = (FW_READY >> 8) as u8;
+        self.f1_regs[self.map.card_status] = CARD_IO_READY | DN_LD_CARD_RDY | UP_LD_CARD_RDY;
+        self.f1_regs[self.map.fw_status] = FW_READY as u8;
+        self.f1_regs[self.map.fw_status + 1] = (FW_READY >> 8) as u8;
         let io = IO_PORT.to_le_bytes();
-        self.f1_regs[REG_IO_PORT_0..REG_IO_PORT_0 + 3].copy_from_slice(&io[..3]);
-        self.f1_regs[REG_WR_BITMAP_L] = 0xFF;
-        self.f1_regs[REG_WR_BITMAP_U] = 0xFF;
+        self.f1_regs[self.map.io_port..self.map.io_port + 3].copy_from_slice(&io[..3]);
+        self.f1_regs[self.map.wr_bitmap..self.map.wr_bitmap + self.map.bitmap_len].fill(0xFF);
         for q in self.ports.iter_mut() { q.clear(); }
         self.next_rd_port = 1;
         self.associated = false;
         self.update_rd_regs();
-        if trace() { eprintln!("[SD8782] initialized (fw status 0xFEDC, io port {:#x})", IO_PORT); }
+        if trace() { eprintln!("[{}] initialized (fw status 0xFEDC, io port {:#x})", self.map.name, IO_PORT); }
     }
 
     /// Reset the card to its power-on state (CMD0).
@@ -204,13 +244,13 @@ impl Sd8782 {
         self.xfer = None;
         self.init();
         self.update_irq();
-        if trace() { eprintln!("[SD8782] card reset"); }
+        if trace() { eprintln!("[{}] card reset", self.map.name); }
     }
 
     /// Select or deselect the card (CMD7).
     pub fn select(&mut self, selected: bool) {
         self.selected = selected;
-        if trace() { eprintln!("[SD8782] card {}", if selected { "selected" } else { "deselected" }); }
+        if trace() { eprintln!("[{}] card {}", self.map.name, if selected { "selected" } else { "deselected" }); }
     }
 
     /// Connect the WiFi to `backend`.
@@ -221,21 +261,37 @@ impl Sd8782 {
     // ---- interrupt / port bookkeeping --------------------------------------
 
     fn update_irq(&mut self) {
-        let level = self.f1_regs[REG_HOST_INT_STATUS] & self.f1_regs[REG_HOST_INT_MASK] != 0;
+        let level = self.f1_regs[self.map.host_int_status] & self.f1_regs[self.map.host_int_mask] != 0;
         self.irq.set_level(level);
     }
 
     /// Recompute the read bitmap and per-port lengths from the port queues.
     fn update_rd_regs(&mut self) {
-        let mut bm: u16 = 0;
-        for p in 0..NUM_PORTS {
+        let mut bm: u32 = 0;
+        for p in 0..self.map.ports {
             let len = self.ports[p].front().map_or(0, |f| f.len()) as u16;
             if len != 0 { bm |= 1 << p; }
-            self.f1_regs[REG_RD_LEN_P0 + 2 * p] = len as u8;
-            self.f1_regs[REG_RD_LEN_P0 + 2 * p + 1] = (len >> 8) as u8;
+            self.f1_regs[self.map.rd_len_p0 + 2 * p] = len as u8;
+            self.f1_regs[self.map.rd_len_p0 + 2 * p + 1] = (len >> 8) as u8;
         }
-        self.f1_regs[REG_RD_BITMAP_L] = bm as u8;
-        self.f1_regs[REG_RD_BITMAP_U] = (bm >> 8) as u8;
+        let n = self.map.bitmap_len;
+        self.f1_regs[self.map.rd_bitmap..self.map.rd_bitmap + n].copy_from_slice(&bm.to_le_bytes()[..n]);
+        if let Some((_, len_reg)) = self.map.cmd_port {
+            let len = self.ports[CMD_PORT].front().map_or(0, |f| f.len()) as u16;
+            self.f1_regs[len_reg..len_reg + 2].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+
+    /// Queue carrying command responses and events.
+    fn ctrl_queue(&self) -> usize {
+        if self.map.cmd_port.is_some() { CMD_PORT } else { CTRL_PORT }
+    }
+
+    /// Interrupt status for the packets waiting on the card.
+    fn up_ld_bits(&self) -> u8 {
+        let cmd = self.map.cmd_port.is_some() && !self.ports[CMD_PORT].is_empty();
+        let data = self.ports[..self.map.ports].iter().any(|q| !q.is_empty());
+        (if cmd { self.map.up_ld_cmd } else { 0 }) | if data { UP_LD } else { 0 }
     }
 
     /// Queue an SDIO packet for the host on `port` and raise UP_LD.
@@ -257,10 +313,11 @@ impl Sd8782 {
         self.now_us = now_us;
         if self.upld_deadline.is_some_and(|d| now_us >= d) {
             self.upld_deadline = None;
-            if self.ports.iter().any(|q| !q.is_empty()) {
+            let up_ld = self.up_ld_bits();
+            if up_ld != 0 {
                 // All write ports are free in this model: report DN_LD with
                 // every interrupt so MLAN's data_sent flag is released.
-                self.f1_regs[REG_HOST_INT_STATUS] |= UP_LD | DN_LD;
+                self.f1_regs[self.map.host_int_status] |= up_ld | DN_LD;
                 self.update_irq();
             }
         }
@@ -287,8 +344,8 @@ impl Sd8782 {
             body[13] = (-90i8) as u8;                                    // nf
             body.extend_from_slice(&f);
             let port = self.next_rd_port;
-            self.next_rd_port = if port >= NUM_PORTS - 1 { 1 } else { port + 1 };
-            if trace() { eprintln!("[SD8782] RX frame {}B -> port {}", f.len(), port); }
+            self.next_rd_port = if port >= self.map.ports - 1 { 1 } else { port + 1 };
+            if trace() { eprintln!("[{}] RX frame {}B -> port {}", self.map.name, f.len(), port); }
             self.push_packet(port, TYPE_DATA, &body);
             room -= 1;
         }
@@ -303,31 +360,40 @@ impl Sd8782 {
 
     fn reg_read(&mut self, func: u8, addr: usize) -> u8 {
         let v = match func {
+            // CCCR interrupt pending: bit n = function n.
+            0 if addr == 0x05 => u8::from(self.interrupt_pending()) << 1,
             0 => *self.f0_regs.get(addr).unwrap_or(&0),
             1 => {
                 let v = *self.f1_regs.get(addr).unwrap_or(&0xFF);
                 // Status is clear-on-read for the bits armed in HOST_INT_RSR.
-                if addr == REG_HOST_INT_STATUS {
-                    let rsr = self.f1_regs[REG_HOST_INT_RSR];
+                if addr == self.map.host_int_status {
+                    let rsr = self.f1_regs[self.map.host_int_rsr];
                     if rsr != 0 { self.f1_regs[addr] &= !(v & rsr); self.update_irq(); }
                 }
                 v
             }
             _ => 0xFF,
         };
-        if trace() && func == 1 && addr != REG_CARD_STATUS { eprintln!("[SD8782] F{} read @{:#04x} = {:#04x}", func, addr, v); }
+        if trace() && func == 1 && addr != self.map.card_status { eprintln!("[{}] F{} read @{:#04x} = {:#04x}", self.map.name, func, addr, v); }
         v
     }
 
+    fn is_read_only(&self, addr: usize) -> bool {
+        let m = self.map;
+        (m.rd_bitmap..m.wr_bitmap + m.bitmap_len).contains(&addr)
+            || (m.fw_status..m.fw_status + 2).contains(&addr)
+            || addr == m.card_status
+    }
+
     fn reg_write(&mut self, func: u8, addr: usize, val: u8) {
-        if trace() { eprintln!("[SD8782] F{} write @{:#04x} = {:#04x}", func, addr, val); }
+        if trace() { eprintln!("[{}] F{} write @{:#04x} = {:#04x}", self.map.name, func, addr, val); }
         match func {
             0 => if addr < self.f0_regs.len() { self.f0_regs[addr] = val },
             1 => {
                 match addr {
                     // Write-0-to-clear (mwifiex writes ~bits to acknowledge).
-                    REG_HOST_INT_STATUS => self.f1_regs[addr] &= val,
-                    REG_RD_BITMAP_L..=REG_WR_BITMAP_U | REG_FW_STATUS_0 | REG_FW_STATUS_1 | REG_CARD_STATUS => {}
+                    _ if addr == self.map.host_int_status => self.f1_regs[addr] &= val,
+                    _ if self.is_read_only(addr) => {}
                     _ if addr < self.f1_regs.len() => self.f1_regs[addr] = val,
                     _ => {}
                 }
@@ -345,8 +411,11 @@ impl Sd8782 {
     }
 
     /// Port addressed by a CMD53 to the I/O port window, if any.
-    fn port_of(addr: u32) -> Option<usize> {
-        (addr & !0xFFF == IO_PORT || addr & 0x1_F000 == IO_PORT).then(|| (addr & 0xF) as usize)
+    fn port_of(&self, addr: u32) -> Option<usize> {
+        if let Some((select, _)) = self.map.cmd_port {
+            if addr & 0x1_F000 == IO_PORT | select { return Some(CMD_PORT); }
+        }
+        (addr & 0x1_F000 == IO_PORT).then(|| addr as usize & (self.map.ports - 1))
     }
 
     /// Data for a CMD53 read of `total` bytes.
@@ -355,22 +424,23 @@ impl Sd8782 {
         if x.write { return vec![0xFF; total]; }
         let (func, addr, op_inc) = (x.func, x.addr, x.op_inc);
         if func == 1 {
-            if let Some(port) = Self::port_of(addr) {
+            if let Some(port) = self.port_of(addr) {
                 let mut out = match self.ports[port].pop_front() {
                     Some(p) => {
-                        if port != CTRL_PORT { self.rx_frames += 1; }
-                        if trace() { eprintln!("[SD8782] host read port {} ({}B of {})", port, p.len(), total); }
+                        if port != self.ctrl_queue() { self.rx_frames += 1; }
+                        if trace() { eprintln!("[{}] host read port {} ({}B of {})", self.map.name, port, p.len(), total); }
                         p
                     }
                     None => {
-                        if trace() { eprintln!("[SD8782] host read empty port {} ({}B)", port, total); }
+                        if trace() { eprintln!("[{}] host read empty port {} ({}B)", self.map.name, port, total); }
                         Vec::new()
                     }
                 };
                 out.resize(total, 0);
                 self.update_rd_regs();
-                if self.ports.iter().all(|q| q.is_empty()) {
-                    self.f1_regs[REG_HOST_INT_STATUS] &= !UP_LD;
+                let up_ld = self.up_ld_bits();
+                self.f1_regs[self.map.host_int_status] &= !(UP_LD | self.map.up_ld_cmd) | up_ld;
+                if up_ld == 0 {
                 } else if self.upld_deadline.is_none() {
                     // More packets queued: interrupt again for the next one.
                     self.upld_deadline = Some(self.now_us + upld_latency_us());
@@ -391,9 +461,9 @@ impl Sd8782 {
             }
         }).collect::<Vec<u8>>().tap(|_| {
             // A block read of the register file reads HOST_INT_STATUS too.
-            if func == 1 && op_inc && (addr as usize) <= REG_HOST_INT_STATUS && addr as usize + total > REG_HOST_INT_STATUS {
-                let rsr = self.f1_regs[REG_HOST_INT_RSR];
-                if rsr != 0 { self.f1_regs[REG_HOST_INT_STATUS] &= !rsr; self.update_irq(); }
+            if func == 1 && op_inc && (addr as usize) <= self.map.host_int_status && addr as usize + total > self.map.host_int_status {
+                let rsr = self.f1_regs[self.map.host_int_rsr];
+                if rsr != 0 { self.f1_regs[self.map.host_int_status] &= !rsr; self.update_irq(); }
             }
         })
     }
@@ -409,9 +479,9 @@ impl Sd8782 {
         if !write || !x.write { return; }
         let data = x.write_buf;
         if func == 1 {
-            if let Some(port) = Self::port_of(addr) {
+            if let Some(port) = self.port_of(addr) {
                 self.host_packet(port, &data);
-                self.f1_regs[REG_HOST_INT_STATUS] |= DN_LD;
+                self.f1_regs[self.map.host_int_status] |= if port == CMD_PORT { self.map.dn_ld_cmd } else { DN_LD };
                 self.update_irq();
                 return;
             }
@@ -427,7 +497,13 @@ impl Sd8782 {
 
     /// Interrupt pending (status & mask).
     pub fn interrupt_pending(&self) -> bool {
-        self.f1_regs[REG_HOST_INT_STATUS] & self.f1_regs[REG_HOST_INT_MASK] != 0
+        self.f1_regs[self.map.host_int_status] & self.f1_regs[self.map.host_int_mask] != 0
+    }
+
+    /// Level of the card's interrupt output, gated by the CCCR master and
+    /// function-1 interrupt enables.
+    pub(crate) fn interrupt_output(&self) -> bool {
+        self.f0_regs[0x04] & 3 == 3 && self.interrupt_pending()
     }
 
     // ---- packets from the host -------------------------------------------------
@@ -440,7 +516,7 @@ impl Sd8782 {
         match ty {
             TYPE_CMD => self.host_command(body),
             TYPE_DATA => self.host_data(body),
-            _ => if trace() { eprintln!("[SD8782] host packet type {} on port {} ({}B)", ty, port, len); },
+            _ => if trace() { eprintln!("[{}] host packet type {} on port {} ({}B)", self.map.name, ty, port, len); },
         }
     }
 
@@ -451,7 +527,7 @@ impl Sd8782 {
         let poff = u16::from_le_bytes([pd[4], pd[5]]) as usize;
         if poff + plen > pd.len() || plen < 14 { return; }
         let frame = pd[poff..poff + plen].to_vec();
-        if trace() { eprintln!("[SD8782] TX frame {}B (assoc={})", plen, self.associated); }
+        if trace() { eprintln!("[{}] TX frame {}B (assoc={})", self.map.name, plen, self.associated); }
         if self.associated {
             if let Some(b) = &self.backend { b.send(frame); self.tx_frames += 1; }
         }
@@ -460,8 +536,8 @@ impl Sd8782 {
     fn push_event(&mut self, ev: u32, data: &[u8]) {
         let mut e = ev.to_le_bytes().to_vec();
         e.extend_from_slice(data);
-        if trace() { eprintln!("[SD8782] EVENT {:#06x}", ev); }
-        self.push_packet(CTRL_PORT, TYPE_EVENT, &e);
+        if trace() { eprintln!("[{}] EVENT {:#06x}", self.map.name, ev); }
+        self.push_packet(self.ctrl_queue(), TYPE_EVENT, &e);
     }
 
     fn host_command(&mut self, c: &[u8]) {
@@ -470,10 +546,10 @@ impl Sd8782 {
         let seq = u16::from_le_bytes([c[4], c[5]]);
         let payload = &c[8..c.len().min(u16::from_le_bytes([c[2], c[3]]) as usize).max(8)];
         if trace() {
-            eprintln!("[SD8782] CMD {:#06x} seq {} ({}B)", cmd, seq, c.len());
+            eprintln!("[{}] CMD {:#06x} seq {} ({}B)", self.map.name, cmd, seq, c.len());
             if crate::env_flag!("METAEMU_TRACE_SD8782_HEX") {
                 let h: Vec<String> = c.iter().map(|b| format!("{:02x}", b)).collect();
-                eprintln!("[SD8782]   {}", h.join(" "));
+                eprintln!("[{}]   {}", self.map.name, h.join(" "));
             }
         }
         let (resp, after): (Vec<u8>, Option<(u32, Vec<u8>)>) = match cmd {
@@ -517,7 +593,7 @@ impl Sd8782 {
                 let mut r = payload.to_vec();
                 r.resize(8, 0);
                 if u16::from_le_bytes([r[2], r[3]]) == 0 { r[2..4].copy_from_slice(&2048u16.to_le_bytes()); }
-                r[4..6].copy_from_slice(&15u16.to_le_bytes());
+                r[4..6].copy_from_slice(&self.mp_end_port().to_le_bytes());
                 (r, None)
             }
             // tx_rate (rate index: 11 = 54 Mbit/s OFDM), ht_info.
@@ -537,7 +613,7 @@ impl Sd8782 {
         body.extend_from_slice(&seq.to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes()); // result: OK
         body.extend_from_slice(&resp);
-        self.push_packet(CTRL_PORT, TYPE_CMD, &body);
+        self.push_packet(self.ctrl_queue(), TYPE_CMD, &body);
         if let Some((ev, data)) = after {
             self.push_event(ev, &data);
             // Any security (WPA/WPA2 via the firmware supplicant) or none:
@@ -546,10 +622,15 @@ impl Sd8782 {
         }
     }
 
+    /// Highest port the host may use: 15 of 16 on the 8782, 32 on the 8977.
+    fn mp_end_port(&self) -> u16 {
+        if self.map.cmd_port.is_some() { self.map.ports as u16 } else { self.map.ports as u16 - 1 }
+    }
+
     fn hw_spec(&self) -> Vec<u8> {
         let mut r = Vec::new();
         r.extend_from_slice(&2u16.to_le_bytes());      // hw_if_version
-        r.extend_from_slice(&0x8782u16.to_le_bytes()); // version
+        r.extend_from_slice(&self.map.chip_id.to_le_bytes()); // version
         r.extend_from_slice(&0u16.to_le_bytes());
         r.extend_from_slice(&32u16.to_le_bytes());     // num_of_mcast_adr
         r.extend_from_slice(&STA_MAC);                 // permanent_addr
@@ -560,7 +641,7 @@ impl Sd8782 {
         r.extend_from_slice(&0x0000_0B03u32.to_le_bytes()); // fw_cap_info: bg + n
         r.extend_from_slice(&0x0042_0000u32.to_le_bytes()); // dot_11n_dev_cap
         r.push(0x11);                                  // dev_mcs_support 1x1
-        r.extend_from_slice(&15u16.to_le_bytes());     // mp_end_port
+        r.extend_from_slice(&self.mp_end_port().to_le_bytes()); // mp_end_port
         r.extend_from_slice(&0u16.to_le_bytes());
         r.extend_from_slice(&[0u8; 8]);
         r
