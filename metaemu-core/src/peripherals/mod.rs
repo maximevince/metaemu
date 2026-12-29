@@ -33,6 +33,7 @@ mod scheduler_kick;
 pub mod coremem_port;
 mod at45_flash;
 mod adc;
+pub(crate) mod fs2340_audio;
 pub(crate) mod fs2340_adc;
 pub(crate) mod fs2340_startup;
 pub(crate) mod fs2340_usb;

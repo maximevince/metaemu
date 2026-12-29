@@ -132,6 +132,8 @@ pub struct Memory {
     master_candidates: Vec<Arc<Mutex<dyn Peripheral>>>,
     /// Emulated time (us), refreshed by the CPU; paces audio-out DMA lists.
     pub now_us: u64,
+    /// When the FS2340 audio DMA next needs service (idle skip).
+    pub(crate) next_audio_us: Option<u64>,
     /// Audio-out MDC lists whose completion is deferred to (due_us, ch, irq).
     deferred_lists: Vec<(u64, Arc<Mutex<dyn Peripheral>>, u8, bool, bool)>,
     /// METAEMU_DMA_PACE=live: audio-out descriptors in flight, one per
@@ -166,6 +168,7 @@ impl Clone for Memory {
             masters: self.masters.clone(),
             master_candidates: self.master_candidates.clone(),
             now_us: self.now_us,
+            next_audio_us: None,
             deferred_lists: self.deferred_lists.clone(),
             live_desc: self.live_desc.clone(),
         }
@@ -235,6 +238,7 @@ impl Memory {
             masters: Vec::new(),
             master_candidates: Vec::new(),
             now_us: 0,
+            next_audio_us: None,
             deferred_lists: Vec::new(),
             live_desc: Vec::new(),
         }
@@ -257,7 +261,7 @@ impl Memory {
 
     /// Microseconds until the earliest deferred DMA completion (idle skip).
     pub fn next_deferred_dma_us(&self) -> Option<u64> {
-        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0))
+        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0)).chain(self.next_audio_us)
             .map(|d| d.saturating_sub(self.now_us).max(1)).min()
     }
 

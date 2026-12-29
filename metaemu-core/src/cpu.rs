@@ -530,6 +530,49 @@ mod fs2340_cpu_tests {
         }
     }
 
+    fn dsp_cpu(fs2340: bool) -> MetaCpu {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = fs2340;
+        MetaCpu::new(memory, Arc::new(Mutex::new(SystemIrqController::new_fs2340())))
+    }
+
+    #[test]
+    fn fs2340_dsp_ram_banks_are_separate() {
+        let mut cpu = dsp_cpu(true);
+        // Codes 16 and 24: [D0A?.0] and [D0B?.0], all pointers at 0.
+        cpu.dsp_ram_write(false, 16, 0x1111);
+        cpu.dsp_ram_write(false, 24, 0x2222);
+        assert_eq!(cpu.dsp_ram_read(false, 16), 0x1111);
+        assert_eq!(cpu.dsp_ram_read(false, 24), 0x2222);
+        assert_eq!(cpu.dsp_ram_read(true, 16), 0);
+    }
+
+    #[test]
+    fn fs2340_dsp_mov_reads_the_accumulator() {
+        let mut cpu = dsp_cpu(true);
+        cpu.threads[0].regs.acc[0][0] = -0x02e4_d97c;
+        cpu.dsp_ram_write(false, 16, 0xf97f_97f1);
+        // MOV D0.15,AC0.0
+        let mov = 0x0078_2184;
+        let tp = crate::isa::lookup(mov).unwrap();
+        cpu.exec(mov, 0x1000, tp).unwrap();
+        assert_eq!(cpu.rd(U_D0, 15), Some(0xfd1b_2684));
+        // With TXMODE.DXSAT the 40-bit value saturates.
+        cpu.threads[0].regs.ct[1] = 0x1f;
+        cpu.threads[0].regs.acc[0][0] = 0x1_0000_0000;
+        cpu.exec(mov, 0x1000, tp).unwrap();
+        assert_eq!(cpu.rd(U_D0, 15), Some(0x7fff_ffff));
+    }
+
+    #[test]
+    fn dsp_mode_3_multiplies_q31_on_the_fs2340_only() {
+        for (fs2340, product) in [(true, 0x2000_0000), (false, 0)] {
+            let mut cpu = dsp_cpu(fs2340);
+            cpu.threads[0].regs.ct[1] = 0x1f;
+            assert_eq!(cpu.dsp_mul32(0x4000_0000, 0x4000_0000), product);
+        }
+    }
+
     #[test]
     fn fs2340_blocking_txstat_read_consumes_one_kick() {
         let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
@@ -4323,6 +4366,11 @@ impl MetaCpu {
             }
             r[ptr_i] = n;
         }
+        // A and B are separate memories, each starting at index 0 (Linux
+        // arch/metag/tbx/tbidspram.S saves them so; the FS2340 filter at
+        // 0x80891478 keeps coefficients in A and samples in B, both from 0).
+        // The FS2026 cores keep the shared view they were verified with.
+        if self.memory.fs2340 { return (a.wrapping_mul(4) & 0x7fff) | b << 15; }
         a.wrapping_mul(4)
     }
     fn h11_read(&mut self, unit1: bool, code: u32) -> u32 {
@@ -4415,7 +4463,7 @@ impl MetaCpu {
         let units_buf = [if dual { false } else { unit1 }, true];
         let units: &[bool] = if dual { &units_buf[..] } else { &units_buf[..1] };
         let txmode = self.active_regs_ref().ct[1];
-        let hi32 = txmode & 3 == 2;
+        let hi32 = self.dsp_high_word(txmode);
         let frac = txmode & 4 != 0;
         let acc_mode = dw & 0x84;
         for &u in units {
@@ -4535,7 +4583,7 @@ impl MetaCpu {
         }
         let major = dtp.opc >> 28;
         let txmode = self.active_regs_ref().ct[1];
-        let hi32 = txmode & 3 == 2 && !env_on!("METAEMU_TMPL_NOHI"); // TXMODE_DXARITH_32H
+        let hi32 = self.dsp_high_word(txmode) && !env_on!("METAEMU_TMPL_NOHI"); // TXMODE_DXARITH_32H
         let frac = txmode & 4 != 0 && !env_on!("METAEMU_TMPL_NOFRAC"); // fractional product shift
         let dacc = dtp.args & 0x10 != 0 && (dw & 0x84) != 0;
         let acc_mode = dw & 0x84;
@@ -4629,6 +4677,15 @@ impl MetaCpu {
         start.wrapping_add(rel)
     }
 
+    /// TXMODE.DXARITH modes that keep the high word of a product: 32H (2) and,
+    /// on the FS2340, 32 (3) (names from Linux metag_regs.h). Mode 3 is
+    /// inferred from the sample-rate converter at 0x80891180, which multiplies
+    /// Q31 weights and samples with TXMODE 0x1f; how its precision differs
+    /// from 32H is not known. The FS2026 cores keep the older behaviour.
+    fn dsp_high_word(&self, txmode: u32) -> bool {
+        txmode & 3 == 2 || (self.memory.fs2340 && txmode & 3 == 3)
+    }
+
     /// DSP 32-bit multiply per TXMODE: 32H arithmetic returns the high word of
     /// the 64-bit product, shifted left by one when the fractional bit is set
     /// (Q31 x Q31 -> Q31); other modes keep the low word.
@@ -4636,7 +4693,21 @@ impl MetaCpu {
         let tm = self.active_regs_ref().ct[1];
         let mut p = (a as i32 as i64) * (b as i32 as i64);
         if tm & 4 != 0 && !env_on!("METAEMU_TMPL_NOFRAC") { p = p.wrapping_shl(1); }
-        if tm & 3 == 2 && !env_on!("METAEMU_TMPL_NOHI") { (p >> 32) as u32 } else { p as u32 }
+        if self.dsp_high_word(tm) && !env_on!("METAEMU_TMPL_NOHI") { (p >> 32) as u32 } else { p as u32 }
+    }
+
+    /// Source of the DSP register MOV/MOVS/NEG (two-operand ADD/SUB group)
+    /// when bit 7 selects an accumulator, as binutils print_dalu decodes it:
+    /// 0x00782184 = MOV D0.15,AC0.0. Saturation to 32 bits under
+    /// TXMODE.DXSAT is inferred. FS2340 only, so that the FS2026 cores keep
+    /// the behaviour they were verified with.
+    fn dsp_mov_acc(&self, w: u32, tp: &Template, unit1: bool) -> Option<u32> {
+        let s2n = (w >> 9) & 31;
+        if !self.memory.fs2340 || tp.ty != InsnType::Dsp || tp.args & 0x40 == 0 || tp.opc >> 28 > 1
+            || w & 0x81 != 0x80 || !(16..20).contains(&s2n) { return None; }
+        let r = self.active_regs_ref();
+        let v = r.acc[unit1 as usize][(s2n - 16) as usize];
+        Some(if r.ct[1] & 0x10 != 0 { v.clamp(i32::MIN as i64, i32::MAX as i64) as u32 } else { v as u32 })
     }
 
     fn exec_alu(&mut self, w: u32, pc: u32, tp: &'static Template) -> Result<Flow> {
@@ -4731,6 +4802,7 @@ impl MetaCpu {
             } else if tp.ty == InsnType::Dsp && (16..20).contains(&s2n) && (w >> 7) & 1 != 0 && tp.args & 0x02 != 0 {
                 // ACC2: src2 is an accumulator part (bit7 selects ACC form).
                 self.active_regs_ref().acc[(base == U_D1) as usize][(s2n - 16) as usize] as u32
+            } else if let Some(v) = self.dsp_mov_acc(w, tp, base == U_D1) { v
             } else if tp.ty == InsnType::Dsp && s2n > 15 { self.dsp_ram_read(base == U_D1, s2n) } else {
                 self.rd(base, s2n).unwrap()
             };
@@ -4784,6 +4856,7 @@ impl MetaCpu {
             let a2 = if o1z { 0 } else if s1n > 15 { self.dsp_ram_read(other1, s1n) } else { self.rd(other, s1n).unwrap_or(0) };
             let b2 = if (16..20).contains(&s2n) && (w >> 7) & 1 != 0 && tp.args & 0x02 != 0 {
                 self.active_regs_ref().acc[other1 as usize][(s2n - 16) as usize] as u32
+            } else if let Some(v) = self.dsp_mov_acc(w, tp, other1) { v
             } else if s2n > 15 { self.dsp_ram_read(other1, s2n) } else { self.rd(other, s2n).unwrap_or(0) };
             let res2: u32 = match major {
                 0 => a2.wrapping_add(b2), 1 => a2.wrapping_sub(b2), 2 => a2 & b2, 3 => a2 | b2, 4 => a2 ^ b2,
