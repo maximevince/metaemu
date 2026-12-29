@@ -10,7 +10,7 @@
 //
 // Code addresses are execution PCs, data addresses have bit 31 set, and
 // peripheral registers are written as they are. "data:" in front of an address
-// forces the data space. Existing names from analysis are replaced, names
+// forces the data space; "OLY5_code:" names an overlay block. Existing names from analysis are replaced, names
 // given by hand are kept and reported.
 //
 // @category META
@@ -136,6 +136,12 @@ public class ApplyAnnotations extends GhidraScript {
 	}
 
 	private Address address(String s, String kind) {
+		if (s.startsWith("OLY")) {
+			String[] f = s.split(":", 2);
+			var space = currentProgram.getAddressFactory().getAddressSpace(f[0]);
+			Address a = space == null ? null : space.getAddress(Long.parseLong(f[1], 16));
+			return a != null && currentProgram.getMemory().contains(a) ? a : null;
+		}
 		boolean data = s.startsWith("data:");
 		long v = Long.parseLong(s.replaceFirst("^(data|code):", "").replaceFirst("^0x", ""), 16);
 		Address code = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(v);

@@ -1,0 +1,54 @@
+# DAB reception on FS2340 V4.5.13. Names are descriptive, except dabphyTask and
+# DAB_PHYInit, which the firmware prints. The hardware interface is described in
+# docs/FS2340_HARDWARE.md, "DAB and FM". SCP = signal conditioning processor,
+# MCP = modulation coprocessor.
+func	b1937120	dab_mode_enter	T0 radio mode 1 (DAB), called by b1936cfc.
+func	b1937154	radio_setup_enter	T0 radio mode 2: jumps to the set-up overlay oly4.
+func	b1950ca4	ucc_irq_attach	ucc_irq_attach(line, handler, arg, disabled): raw line of the controller at 0x04820000. 8 = MCP, 9 = SCP, 36 = sample pipelines.
+func	b1952490	ucc_pipeline_isr	Sample pipeline interrupt (line 36).
+func	b1954590	mcp_load_code	Loads compressed code into the coprocessor through 0x02001200 and 0x02001218.
+func	b1954d98	mcp_load_data	Loads the initial data items into the radio memory.
+func	b1956204	mcp_write_low	mcp_write_low(mcp, item, src, n): copies words to MCP data items, bits 23:0.
+func	b19562bc	mcp_write_high	Same with the item in bits 31:8 of each word.
+func	b1956724	mcp_read_low	mcp_read_low(mcp, item, dst, n).
+func	b1955cd8	mcp_read_high	Same with the item in bits 31:8 of each word.
+func	b19568d0	mcp_irq_register	mcp_irq_register(mcp, handler, bit, arg, clear). The DAB code uses bit 29.
+func	b1956a14	mcp_isr	MCP interrupt (line 8): status 0x02001014, enable 0x02001010, clear 0x02001018.
+func	b1956f94	scp_irq_register	scp_irq_register(scp, handler, bit, arg, clear). Bits are shifted left by 8 in the registers.
+func	b19570ac	scp_isr	SCP interrupt (line 9): status 0x02041008, enable 0x0204100c, clear 0x02041010.
+func	b1957230	scp_set_nco	Mixer frequency, 26 bits, full scale = input clock: 0x02041100 bits 31:29 and 0x02041104 bits 31:8 (signed).
+func	b19572c8	scp_set_agc_window	Window length (0x020410c8, samples - 1 from bit 14) and two level thresholds (0x020410c0, 0x020410c4).
+func	b1957424	scp_read_overflow_count	Samples above the threshold in the last window, 0x020410d0 and 0x020410d8.
+func	b19574a4	scp_read_level	Level of the last window, 0x020410d4 and 0x020410dc.
+func	b1957fc0	scp_set_symbol_timer	Symbol length, symbols per frame, null symbol length: 0x020411a0, a4, a8.
+func	b1947dc4	tuner_pll_calculate	Frequency to divider settings: 1.75 MHz low side, reference 38.4 MHz.
+func	b194875c	tuner_pll_set	Programs the synthesizer (0x02017304, 0x02017324) and waits for the calibration.
+func	b1949848	tuner_set_frequency	Tunes the front end to a frequency in Hz.
+func	b194ad64	tuner_task	CTuning Task: runs the queued frequency changes.
+func	b194aec0	tuner_queue_frequency	Driver function +0x3c: queues a frequency change and calls back.
+func	b194b068	tuner_agc	Driver function +0x54: sets the analogue gain from the measured level.
+func	b194d4c8	dabphyTask	Task that owns the DAB physical layer.
+func	OLY5_code:b7031044	phy_set_state	phy_set_state(state, reset, phy). 0 stop, 1 tuned, 2 fine sync, 3 receive, 5 coarse frequency, 6 find null symbol, 9 spectrum.
+func	OLY5_code:b70315d4	phy_control_task	Message loop of the state machine; messages come from the coprocessor events.
+func	OLY5_code:b7032074	phy_on_frequency_offset	Message 2 (event 7).
+func	OLY5_code:b703249c	phy_on_sync_result	Messages 0 and 1 (events 3 and 8). Tries modes 1 to 4; after five rounds without a correlation above 1000 it reports no signal (status 0xfb).
+func	OLY5_code:b7033a08	phy_agc_isr	SCP bit 0x800000: gain, DC offset and IQ balance. Every 0.5 ms while tuning.
+func	OLY5_code:b70332f0	phy_power_isr	SCP bit 0x80000: digital gain from the power behind the filter.
+func	OLY5_code:b7036964	phy_command	phy_command(mode, command, phy): sends a command to the coprocessor and waits until it is acknowledged (event 4).
+func	OLY5_code:b7036df8	phy_receive_task	Issues the command of each state and queues the FIC and MSC decoding jobs.
+func	OLY5_code:b70381fc	phy_command_done	Releases phy_command.
+func	OLY5_code:b70399dc	viterbi_add_segment	viterbi_add_segment(steps, blocks, puncturing, last): 0x02048018 to 0x02048028.
+func	OLY5_code:b7039b34	viterbi_start_job	Four profile segments, then the six tail steps with vector 0xcccccc.
+func	OLY5_code:b7039c70	viterbi_next_job	Starts the next FIC or MSC decoding job.
+func	OLY5_code:b703a5ac	viterbi_done_isr	Reads the error count from 0x02048044 and queues the result.
+func	OLY5_code:b703a740	viterbi_task	Passes decoded blocks on.
+func	OLY5_code:b703a900	viterbi_init	Generator polynomials, energy dispersal polynomial, pipelines.
+func	OLY5_code:b703b530	mcp_send_command	Writes a code address to the mailbox, item 0x18020.
+func	OLY5_code:b703d288	mcp_prepare_command	Parameters and code address of each command.
+func	OLY5_code:b703f324	mcp_set_sample_buffers	Two sample buffers and the number of samples to keep and skip.
+func	OLY5_code:b7040650	mcp_event_isr	Reads the event ring: codes at items 0x19004, values at 0x19014, write index 0x19024, read index 0x19025.
+func	OLY5_code:b7045e28	DAB_PHYInit	Named by its log string.
+func	OLY5_code:b7047a60	fic_soft_bit_pointers	16 read pointers for the soft bits of one FIC block.
+func	OLY5_code:b70479a0	msc_soft_bit_pointers	16 read pointers into the ring of 136 frames: this is the time deinterleaver.
+label	data:e28bbe18	phy_context	Pointer to the state of the DAB physical layer (+4 MCP, +8 SCP, +0xb8 state, +0x7b0 tuner driver).
+label	data:e28ba8e0	dab_puncturing_vectors	PI_1 to PI_24 of EN 300 401.
