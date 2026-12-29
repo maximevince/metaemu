@@ -192,6 +192,11 @@ pub struct HleState {
     pub(super) pc_bits: Vec<u64>,
     pub(super) next_scan: u64,
     scans: u32,
+    /// FS2340: what the last scan saw of the RAM, to look only at pages
+    /// written since: write counters, memory map, hits by RAM address.
+    seen: Vec<u32>,
+    seen_epoch: Option<u32>,
+    seen_hits: Vec<(u32, Kind, &'static [u32])>,
 }
 
 /// Word reader with a write overlay (sequential C semantics without touching
@@ -402,17 +407,35 @@ impl MetaCpu {
         let m = &self.memory;
         let sigs = if m.fs2340 { SIGS_FS2340 } else { SIGS };
         scan_words(sigs, 0x8000_0000, |i| m.read32(0x8000_0000 + 4 * i as u32).unwrap_or(0), 0x5_0000 / 4, &mut found);
+        let mut hits = Vec::new();
         for (base, data) in m.ram_slices() {
             if base < 0x8005_0000 && !m.fs2340 { continue; }
             let rd = |i: usize| data.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            scan_words(sigs, base, rd, data.len() / 4, &mut found);
+            let n = data.len() / 4;
+            if !m.fs2340 || base & 0xFFF != 0 { scan_words(sigs, base, rd, n, &mut hits); continue; }
+            let same = |a: u32| {
+                let p = (a >> 12) as usize;
+                self.hle.seen_epoch == Some(m.code_epoch) && self.hle.seen.get(p) == m.code_gen.get(p)
+            };
+            for first in (0..n).step_by(1024) {
+                let a = base + 4 * first as u32;
+                // A signature may run into the next page.
+                if same(a) && same(a.wrapping_add(0x1000)) {
+                    hits.extend(self.hle.seen_hits.iter().filter(|h| h.0 & !0xFFF == a));
+                } else {
+                    scan_words(sigs, a, |i| rd(first + i), (n - first).min(1024 + 16), &mut hits);
+                }
+            }
         }
+        found.extend_from_slice(&hits);
+        let seen = m.fs2340.then(|| (m.code_gen.clone(), m.code_epoch));
         if m.fs2340 {
             // Plain code runs from the 0xb... alias of RAM; MiniM code has to be
             // expanded before comparing.
             for f in &mut found { if f.0 < 0x4000_0000 { f.0 |= 0x8000_0000; } }
             for pc in (FS2340_LIB_WINDOW.0..FS2340_LIB_WINDOW.1).step_by(4) {
-                if let Some(&(k, sig)) = sigs.iter().find(|s| self.fs2340_code_is(pc, s.1)) { found.push((pc, k, sig)); }
+                let Ok((w, _)) = self.fetch_fs2340_instruction(pc) else { continue };
+                if let Some(&(k, sig)) = sigs.iter().find(|s| s.1[0] == w && self.fs2340_code_is(pc, s.1)) { found.push((pc, k, sig)); }
             }
         }
         // SDK <= 2.6 cores run from the 0x4000_0000 alias of the DDR: register
@@ -428,6 +451,10 @@ impl MetaCpu {
                 if !self.hle.found.iter().any(|g| g.0 == f.0 && g.1 == f.1) { eprintln!("[HLE] {:?} at {:08x}", f.1, f.0); }
             }
         }
+        if let Some((gens, epoch)) = seen { (self.hle.seen, self.hle.seen_epoch, self.hle.seen_hits) = (gens, Some(epoch), hits); }
+        // Nothing new: translated code stays valid.
+        if !self.hle.pc_bits.is_empty() && self.hle.found.len() == found.len()
+            && self.hle.found.iter().zip(&found).all(|(a, b)| a.0 == b.0 && a.1 == b.1) { return; }
         self.hle.pages.clear();
         self.hle.page_bits = vec![0u64; 1024];
         self.hle.pc_bits = vec![0u64; 1024];
@@ -473,7 +500,8 @@ impl MetaCpu {
         if !hle_on() && rom.is_none() { return None; }
         if hle_on() && self.instruction_count >= self.hle.next_scan && !env_on!("METAEMU_NO_BN_HLE") {
             // Frequent rescans while the boot chain is still loading code,
-            // rare ones afterwards (a scan costs a few milliseconds).
+            // rare ones afterwards. On the FS2340 a scan looks only at the
+            // pages written since the last one.
             self.hle.next_scan = self.instruction_count + if self.hle.scans < 10 { SCAN_INTERVAL } else { 10 * SCAN_INTERVAL };
             self.hle_scan();
         }
