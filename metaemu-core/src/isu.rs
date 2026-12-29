@@ -15,7 +15,7 @@ fn u32le(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 
 fn at45(a: u32) -> usize { (a >> 10) as usize * PAGE + (a & 0x3FF) as usize }
 
 /// CRC-16/CCITT-FALSE (ROM `_rom_crc16`); over data+CRC the residue is 0x1D0F.
-fn crc16(b: &[u8]) -> u16 {
+pub(crate) fn crc16(b: &[u8]) -> u16 {
     let mut c: u16 = 0xFFFF;
     for &x in b {
         c ^= (x as u16) << 8;
@@ -24,7 +24,7 @@ fn crc16(b: &[u8]) -> u16 {
     c
 }
 
-fn md5(msg: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(msg: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
         5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
         4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
@@ -77,6 +77,9 @@ fn parse_isu(d: &[u8]) -> Result<Isu, anyhow::Error> {
 /// Read a path from the ISU file, generate a flash image, and return the path to the generated flash file
 pub fn isu_to_flash(isu_path: &Path, config: &crate::config::MetaemuConfig) -> Result<std::path::PathBuf, anyhow::Error> {
     let isu_data = fs::read(isu_path)?;
+    if crate::fs2340_image::is_fs2340_update(&isu_data) {
+        return Err(anyhow!("this is an FS2340 update: use `metaemu-cli run-fs2340` or give it to metaemu-ui directly"));
+    }
     let isu = parse_isu(&isu_data)?;
     
     let fw_name = format!("{}_V{}.bin", isu.module, isu.version);

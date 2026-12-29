@@ -1,12 +1,12 @@
 //! FS2340 (Venice X) HLE loader.
 //!
-//! Loads the decoded module/command output produced by
-//! `frontier-fs2340/tools/extract_fs2340_modules.py` into a RAM-only machine
+//! Loads the application from an update file (`fs2340_image.rs`) into the machine
 //! and starts one of the two startup threads described by the chain-0 type-3
 //! record. This skips the unavailable flash bootloader while exercising the
 //! real META/MiniM code of the application image.
 
 use crate::cpu::MetaCpu;
+use crate::fs2340_image::{Command, UpdateImage, FLASH_BASE};
 use crate::hw::keytable::{self, KeyTable};
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
@@ -16,59 +16,8 @@ use crate::peripherals::{
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Manifest {
-    pub(crate) chains: Vec<ChainInfo>,
-    payload_offset: Option<usize>,
-    flash_payload_base: Option<usize>,
-    size: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ChainInfo {
-    pub(crate) name: String,
-    pub(crate) file: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SetupOp {
-    op: String,
-    #[serde(default)]
-    address: Option<u32>,
-    #[serde(default)]
-    value: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Cmd {
-    pub(crate) tag: u32,
-    #[serde(default)]
-    arg: Option<u32>,
-    #[serde(default)]
-    length: Option<usize>,
-    #[serde(default)]
-    payload_hex: Option<String>,
-    #[serde(default)]
-    ops: Option<Vec<SetupOp>>,
-    #[serde(default, rename = "u32")]
-    pub(crate) words: Option<Vec<u32>>,
-    #[serde(default)]
-    pub(crate) module: Option<String>,
-    #[serde(default)]
-    pub(crate) address: Option<u32>,
-    #[serde(default)]
-    pub(crate) size: Option<u32>,
-    #[serde(default)]
-    pub(crate) value: Option<u32>,
-    #[serde(default)]
-    pub(crate) data_offset: Option<u64>,
-    #[serde(default)]
-    data_length: Option<u64>,
-}
 
 /// RAM windows needed by the FS2340 application image.
 pub(crate) const RAM_WINDOWS: &[(u32, u32, &str)] = &[
@@ -105,70 +54,31 @@ fn fill_ram(memory: &mut Memory, address: u32, size: u32, value: u32) -> Result<
     Ok(())
 }
 
-/// Load decoded FS2340 output directory into a RAM-only MetaCpu and select one
-/// startup thread (`thread` 0 or 1; 0 = entry 0xb1932e40, 1 = entry 0xb2000000).
+/// Build the machine and start the application of `image`.
 /// `thread`: 0 = T0 only, 1 = T1 only, 2 = start both startup threads.
-pub fn load_fs2340_extracted(dir: &Path, chain_index: usize, thread: u8) -> Result<MetaCpu> {
-    load_fs2340_with_flash(dir, chain_index, thread, None, None)
-}
-
-/// Start the application with an optional read-only SPI backing image.
-pub fn load_fs2340_with_flash(
-    dir: &Path,
-    chain_index: usize,
-    thread: u8,
-    update_image: Option<&Path>,
-    flash_dump: Option<&Path>,
-) -> Result<MetaCpu> {
-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)
-        .context("reading FS2340 manifest.json")?;
-    let chain = manifest.chains.get(chain_index)
-        .ok_or_else(|| anyhow!("FS2340 chain index {chain_index} out of range (have {})", manifest.chains.len()))?;
-    let chain_path = dir.join(&chain.file);
-    let chain_bin = std::fs::read(&chain_path)
-        .with_context(|| format!("reading decoded chain {}", chain_path.display()))?;
-    let cmd_path = dir.join(chain.file.replace(".bin", ".commands.json"));
-    let commands: Vec<Cmd> = serde_json::from_slice(&std::fs::read(&cmd_path)?)
-        .with_context(|| format!("parsing {}", cmd_path.display()))?;
+/// The SPI flash holds the update, or `flash_dump` if there is one.
+pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_dump: Option<&Path>) -> Result<MetaCpu> {
+    let chain = image.chains.get(chain_index)
+        .ok_or_else(|| anyhow!("FS2340 chain index {chain_index} out of range (have {})", image.chains.len()))?;
 
     let mut memory = Memory::new();
     memory.fs2340 = true;
     add_fs2340_ram(&mut memory);
     let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
-    let flash = match (update_image, flash_dump) {
-        (Some(path), None) => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("reading FS2340 update {}", path.display()))?;
-            let offset = manifest.payload_offset.context("missing payload offset in FS2340 manifest")?;
-            let base = manifest.flash_payload_base.context("missing flash offset in FS2340 manifest")?;
-            let declared_offset = bytes.get(4..8).map(|field| {
-                u32::from_le_bytes(field.try_into().unwrap()) as usize
-            });
-            if !bytes.starts_with(&[0x76, 0x11, 0, 0])
-                || declared_offset != Some(offset)
-                || manifest.size != Some(bytes.len())
-            {
-                bail!("FS2340 update header or length differs from the extraction manifest");
-            }
-            let payload = bytes.get(offset..).context("FS2340 payload offset is out of range")?;
-            if base > 0x0100_0000 || payload.len() > 0x0100_0000 - base {
-                bail!("FS2340 payload exceeds the 24-bit flash address space");
-            }
-            Some(FlashWindow { base, bytes: payload.to_vec() })
-        }
-        (None, Some(path)) => {
+    let flash = match flash_dump {
+        Some(path) => {
             let bytes = std::fs::read(path)
                 .with_context(|| format!("reading FS2340 flash dump {}", path.display()))?;
             if bytes.is_empty() || bytes.len() > 0x0100_0000 {
                 bail!("FS2340 flash dump must fit in the 24-bit flash address space");
             }
-            Some(FlashWindow { base: 0, bytes })
+            FlashWindow { base: 0, bytes }
         }
-        (None, None) => None,
-        (Some(_), Some(_)) => bail!("select either an FS2340 update image or a flash dump"),
+        None if image.flash.len() > 0x0100_0000 - FLASH_BASE => bail!("the update does not fit in the flash"),
+        None => FlashWindow { base: FLASH_BASE, bytes: image.flash.clone() },
     };
     let panel_gpio = Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let mut flash_serial = Fs2340Serial::new(0x0201_6500, 92, irq.clone(), flash);
+    let mut flash_serial = Fs2340Serial::new(0x0201_6500, 92, irq.clone(), Some(flash));
     flash_serial.attach_panel(panel_gpio.clone());
     let flash_serial = Arc::new(Mutex::new(flash_serial));
     let aux_serial = Arc::new(Mutex::new(Fs2340Serial::new(0x0201_5e00, 90, irq.clone(), None)));
@@ -203,60 +113,27 @@ pub fn load_fs2340_with_flash(
         memory.add_region(region);
     }
 
-    let mut startup_words: Option<Vec<u32>> = None;
+    let mut startup_words: Option<&Vec<u32>> = None;
     let mut setup_writes: Vec<(u32, u32)> = Vec::new();
-    let mut setup_delays = 0usize;
-    let mut module: Option<String> = None;
     let mut loads = 0usize;
     let mut fills = 0usize;
     let mut loaded_bytes = 0usize;
-    let mut module_names: Vec<String> = Vec::new();
+    let mut module_names: Vec<&String> = Vec::new();
 
-    for c in &commands {
-        match c.tag {
-            16 => {
-                module = c.module.clone();
-                if let Some(m) = &module { if !module_names.contains(m) { module_names.push(m.clone()); } }
-            }
-            0 => {
-                let address = c.address.ok_or_else(|| anyhow!("load without address"))?;
-                let off = c.data_offset.ok_or_else(|| anyhow!("load without data_offset"))? as usize;
-                let len = c.data_length.or(c.size.map(|s| s as u64)).ok_or_else(|| anyhow!("load without length"))? as usize;
-                let end = off.checked_add(len).ok_or_else(|| anyhow!("load offset overflow"))?;
-                let data = chain_bin.get(off..end)
-                    .ok_or_else(|| anyhow!("load data out of decoded chain: {off:#x}+{len:#x}"))?;
-                write_ram(&mut memory, address, data)?;
+    for command in &chain.commands {
+        match command {
+            Command::Module(name) => if !module_names.contains(&name) { module_names.push(name); },
+            Command::Load { address, data } => {
+                write_ram(&mut memory, *address, &chain.data[data.clone()])?;
                 loads += 1;
-                loaded_bytes += len;
+                loaded_bytes += data.len();
             }
-            4 => {
-                let address = c.address.ok_or_else(|| anyhow!("fill without address"))?;
-                let size = c.size.ok_or_else(|| anyhow!("fill without size"))?;
-                fill_ram(&mut memory, address, size, c.value.unwrap_or(0))?;
+            Command::Fill { address, size, value } => {
+                fill_ram(&mut memory, *address, *size, *value)?;
                 fills += 1;
             }
-            5 => {
-                if let Some(ops) = &c.ops {
-                    for op in ops {
-                        match op.op.as_str() {
-                            "write32" => {
-                                if let (Some(a), Some(v)) = (op.address, op.value) {
-                                    setup_writes.push((a, v));
-                                }
-                            }
-                            _ => setup_delays += 1,
-                        }
-                    }
-                }
-            }
-            3 => {
-                if let Some(w) = &c.words {
-                    if startup_words.is_none() && w.len() == 8 {
-                        startup_words = Some(w.clone());
-                    }
-                }
-            }
-            other => bail!("unsupported FS2340 loader command tag {other}"),
+            Command::Setup(writes) => setup_writes.extend(writes),
+            Command::Startup(words) => if startup_words.is_none() && words.len() == 8 { startup_words = Some(words); },
         }
     }
 
@@ -298,8 +175,9 @@ pub fn load_fs2340_with_flash(
     // are in their final state regardless of what the init script wrote.
     cpu.start_fs2340(&selected);
 
+    println!("[FS2340] {} {}", image.product, image.version);
     println!("[FS2340] chain {} ({}), modules={:?}", chain_index, chain.name, module_names);
-    println!("[FS2340] loaded {loads} load(s) ({loaded_bytes} bytes), {fills} fill(s), {} setup write(s), {setup_delays} delay/other op(s)",
+    println!("[FS2340] loaded {loads} load(s) ({loaded_bytes} bytes), {fills} fill(s), {} setup write(s)",
         setup_writes.len());
     println!("[FS2340] type-3 words: {:08x?}", words);
     for &(t, entry, stack) in &selected {

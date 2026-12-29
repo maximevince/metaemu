@@ -8,8 +8,8 @@ restrictions (see below) because it does not know the META architecture.
 
 ```sh
 P=/path/to/kenwood_st100s
-target/release/metaemu-cli run-fs2340 --extracted $P/work/fs2340-0082 \
-  --update-image $P/ir-mmi-FS2340-0000-0082_V4.5.13.707296-1A37.isu.bin \
+target/release/metaemu-cli run-fs2340 \
+  $P/ir-mmi-FS2340-0000-0082_V4.5.13.707296-1A37.isu.bin \
   --thread 2 --gdb 1234
 
 # in another terminal: interactive ...

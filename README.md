@@ -58,7 +58,7 @@ cargo run --release --bin metaemu-cli -- run-flash --flash "../dump/Roberts istr
 cargo run --release --bin metaemu-cli -- run0037 --map ../unpack/ram_0037/map.json --max-instr 1000 --dump-regs
 
 # FS2340 application firmware (see "FS2340" below)
-cargo run --release --bin metaemu-cli -- run-fs2340 --extracted <modules> --update-image <file.isu.bin>
+cargo run --release --bin metaemu-cli -- run-fs2340 <file.isu.bin>
 
 # Homebrew ELF (loader is currently a stub)
 cargo run --release --bin metaemu-cli -- runelf --elf firmware.elf --max-instr 10000
@@ -90,7 +90,7 @@ stored at flash offset `0x10800` (e.g. `ir-mmi-FS2026-0500-0037_V2.10.13...bin`
 
 The FS2340 application firmware V4.5.13 (`ir-mmi-FS2340-0000-0082`) boots to its
 menus and can be used with the drawn front panel. The bootloader is not emulated:
-the application modules are loaded directly.
+the emulator loads the application from the update file directly.
 
 | Function | Status |
 |---|---|
@@ -105,21 +105,21 @@ the application modules are loaded directly.
 | Bluetooth | simulated controller and phone only, the host's adapter is not used |
 | Infrared remote, restart after a reboot request | not emulated |
 
-Two inputs are needed, neither is part of this repository:
+Other FS2340 updates (other radios, other versions) are unpacked too, but have not been
+tested. Versions from about V4.8 need memory that is not modelled yet and stop at once.
 
-- the update file `ir-mmi-FS2340-0000-0082_V4.5.13.707296-1A37.isu.bin`
-- its unpacked modules, a folder with `manifest.json` and `decoded/`, made by
-  `extract_fs2340_modules.py` (not published yet)
+The only input is the update file `ir-mmi-FS2340-0000-0082_V4.5.13.707296-1A37.isu.bin`,
+which is not part of this repository. The emulator checks and unpacks it itself.
 
 ```bash
 # With the front panel, sound, and Wi-Fi
-metaemu-ui --fs2340 <modules> --update-image <file.isu.bin> --flash-state settings.bin --wifi
+metaemu-ui <file.isu.bin> --flash-state settings.bin --wifi
 
 # With a USB stick made from a folder (read-only)
-METAEMU_USB_DIR=<folder> metaemu-ui --fs2340 <modules> --update-image <file.isu.bin> --flash-state settings.bin
+METAEMU_USB_DIR=<folder> metaemu-ui <file.isu.bin> --flash-state settings.bin
 
 # Without a window, at the speed of the real radio, sound and pictures to files
-metaemu-cli --realtime run-fs2340 --extracted <modules> --update-image <file.isu.bin> \
+metaemu-cli --realtime run-fs2340 <file.isu.bin> \
   --flash-state settings.bin --wifi --audio-wav out.wav --panel-dir pictures
 ```
 

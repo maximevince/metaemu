@@ -23,13 +23,13 @@ for both the link and the Ghidra command.
 ## Import the firmware
 
     cargo build --release -p metaemu-cli
-    target/release/metaemu-cli export-ghidra --extracted EXTRACTED --out EXPORT
+    target/release/metaemu-cli export-ghidra UPDATE.isu.bin --out EXPORT
     mkdir -p PROJECT_DIR
     /opt/ghidra/support/analyzeHeadless PROJECT_DIR fs2340 \
         -import EXPORT/fs2340.map -loader BinaryLoader -processor META:LE:32:HTP \
         -preScript ImportFs2340.java EXPORT
 
-`EXTRACTED` is the directory that `run-fs2340` takes. The imported file only
+`UPDATE.isu.bin` is the file that `run-fs2340` takes. The imported file only
 serves to create a program; the script replaces its memory. Import and analysis
 take about a minute and a half.
 

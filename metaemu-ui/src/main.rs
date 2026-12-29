@@ -236,12 +236,12 @@ impl EmulatorApp {
         Self::new_internal_skin(cpu, scale, Some(skin))
     }
 
-    /// Boot an extracted FS2340 application image (320x240 colour panel).
-    pub fn new_fs2340(modules: &std::path::Path, update: Option<&std::path::Path>, scale: u32, skin: Option<SkinView>) -> anyhow::Result<Self> {
+    /// Boot the application of an FS2340 update (320x240 colour panel).
+    pub fn new_fs2340(update: &metaemu_core::fs2340_image::UpdateImage, scale: u32, skin: Option<SkinView>) -> anyhow::Result<Self> {
         println!("metaemu-ui: FS2340 mode");
         let (w, h) = metaemu_core::fs2340::PANEL_SIZE;
         std::env::set_var("METAEMU_TFT", format!("{w}x{h}"));
-        let cpu = metaemu_core::fs2340::load_fs2340_with_flash(modules, 0, 2, update, None)?;
+        let cpu = metaemu_core::fs2340::load_fs2340(update, 0, 2, None)?;
         Self::new_internal_skin(cpu, scale, skin)
     }
 
@@ -1150,7 +1150,6 @@ fn main() -> anyhow::Result<()> {
     let mut hw_path: Option<PathBuf> = None;
     let mut autodetect_hw = false;
     let mut product_id: Option<String> = None;
-    let mut fs2340_modules: Option<PathBuf> = None;
     let mut fs2340_update: Option<PathBuf> = None;
     let mut fs2340_state: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -1165,7 +1164,13 @@ fn main() -> anyhow::Result<()> {
         } else if a == "--id" {
             product_id = it.next().cloned();
         } else if a == "--fs2340" {
-            match it.next() { Some(d) => fs2340_modules = Some(PathBuf::from(d)), None => anyhow::bail!("--fs2340 needs a directory path") }
+            // Older command lines: a folder with the unpacked update, which is
+            // no longer needed, then --update-image.
+            match it.next() {
+                Some(p) if std::path::Path::new(p).is_dir() => {}
+                Some(p) => fs2340_update = Some(PathBuf::from(p)),
+                None => anyhow::bail!("--fs2340 needs a .isu.bin file"),
+            }
         } else if a == "--update-image" {
             match it.next() { Some(f) => fs2340_update = Some(PathBuf::from(f)), None => anyhow::bail!("--update-image needs a .isu.bin file") }
         } else if a == "--flash-state" {
@@ -1222,9 +1227,14 @@ fn main() -> anyhow::Result<()> {
             positional.push(a.clone());
         }
     }
-    if let Some(modules) = &fs2340_modules {
-        let skin = if no_skin { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
-        let mut app = EmulatorApp::new_fs2340(modules, fs2340_update.as_deref(), 4, skin)?;
+    let fs2340_update = fs2340_update.or_else(|| {
+        positional.first().map(PathBuf::from).filter(|p| metaemu_core::fs2340_image::is_fs2340_update_file(p))
+    });
+    if let Some(path) = &fs2340_update {
+        let update = metaemu_core::fs2340_image::UpdateImage::open(path)?;
+        let st100s = update.product.ends_with("-0082");
+        let skin = if no_skin || !st100s { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
+        let mut app = EmulatorApp::new_fs2340(&update, 4, skin)?;
         if let Some(folder) = std::env::var_os("METAEMU_USB_DIR").filter(|_| !no_usb) {
             metaemu_core::fs2340::attach_usb_folder(&lock_emu(&app.emu).cpu, std::path::Path::new(&folder))?;
         }
@@ -1232,8 +1242,8 @@ fn main() -> anyhow::Result<()> {
             app.flash_state = Some(metaemu_core::fs2340_flash::FlashState::open(&lock_emu(&app.emu).cpu, path)?);
         }
         app.keys.path = app.skin.as_ref().map(|s| s.path.clone());
-        app.canvas.window_mut().set_title(&window_title(Some("Kenwood CR-ST100S")))?;
-        app.image_name = modules.display().to_string();
+        app.canvas.window_mut().set_title(&window_title(Some(if st100s { "Kenwood CR-ST100S" } else { &update.product })))?;
+        app.image_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if wifi && !no_wifi {
             let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
             metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
@@ -1664,10 +1674,8 @@ USAGE
   scale         OLED zoom factor (default 4)
   No path: the single flash dump in ./dump or ../dump, if there is exactly one.
 
-  --fs2340 <dir>  FS2340 (Venice X) application modules made by
-                extract_fs2340_modules.py; add --update-image <file.isu.bin>
-                for the SPI flash contents.
-  --flash-state <file>  with --fs2340: keep the flash (settings) in this file
+  <update.isu.bin>  an FS2340 (Venice X) update is recognised and started directly.
+  --flash-state <file>  FS2340: keep the flash (settings) in this file
                 between runs. Delete it for a factory reset.
 
 OPTIONS

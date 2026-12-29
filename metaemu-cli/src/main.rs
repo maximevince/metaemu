@@ -1,4 +1,5 @@
 use metaemu_core::gdb::{Description, GdbServer, Start};
+use metaemu_core::fs2340_image::UpdateImage;
 use clap::{Parser, Subcommand};
 use metaemu_core::{AudioFormat, create_cpu_from_ram_image, MetaCpu, StopReason};
 use metaemu_core::peripherals::{UsbDevice, UsbHost};
@@ -500,11 +501,10 @@ enum Commands {
         gdb: GdbOptions,
     },
 
-    /// Disassemble FS2340 code from the extracted application image
+    /// Disassemble FS2340 code of an update file
     DisasmFs2340 {
-        /// Directory produced by extract_fs2340_modules.py
-        #[arg(long, value_name = "DIR")]
-        extracted: PathBuf,
+        /// Update file (.isu.bin)
+        update: PathBuf,
 
         /// Execution address range START:END in hex (repeatable)
         #[arg(long, value_name = "START:END", required = true)]
@@ -513,26 +513,29 @@ enum Commands {
 
     /// Write the FS2340 application image for the Ghidra META module
     ExportGhidra {
-        /// Directory produced by extract_fs2340_modules.py
-        #[arg(long, value_name = "DIR")]
-        extracted: PathBuf,
+        /// Update file (.isu.bin)
+        update: PathBuf,
 
         /// Output directory for fs2340.bin and fs2340.map
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
 
-    /// Boot the FS2340 application image from extracted decoded modules (HLE)
+    /// Boot the application of an FS2340 update file (the boot loader is skipped)
     RunFs2340 {
-        /// Directory produced by extract_fs2340_modules.py
-        #[arg(long, value_name = "DIR")]
-        extracted: PathBuf,
+        /// Update file (.isu.bin)
+        #[arg(required_unless_present = "update_image")]
+        update: Option<PathBuf>,
 
-        /// Original ISU update to map into SPI flash
-        #[arg(long, value_name = "FILE", conflicts_with = "flash_dump")]
+        /// Older way to name the update file
+        #[arg(long, hide = true, conflicts_with = "update")]
         update_image: Option<PathBuf>,
 
-        /// Full SPI flash dump to attach read-only
+        /// No longer needed: folder with the unpacked update
+        #[arg(long, hide = true, requires = "update_image")]
+        extracted: Option<PathBuf>,
+
+        /// Full SPI flash dump to use instead of the update's flash contents
         #[arg(long, value_name = "FILE")]
         flash_dump: Option<PathBuf>,
 
@@ -609,9 +612,9 @@ fn main() -> anyhow::Result<()> {
         Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs, gdb } => {
             run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs, &gdb)
         }
-        Commands::DisasmFs2340 { extracted, range } => {
+        Commands::DisasmFs2340 { update, range } => {
             use std::io::Write;
-            let cpu = metaemu_core::fs2340::load_fs2340_extracted(&extracted, 0, 2)?;
+            let cpu = metaemu_core::fs2340::load_fs2340(&UpdateImage::open(&update)?, 0, 2, None)?;
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
             for r in &range {
                 let (start, end) = r.split_once(':').ok_or_else(|| anyhow::anyhow!("range must be START:END"))?;
@@ -625,11 +628,10 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::ExportGhidra { extracted, out } => metaemu_core::ghidra_export::export(&extracted, &out),
-        Commands::RunFs2340 { extracted, update_image, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
-            let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
-                &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
-            )?;
+        Commands::ExportGhidra { update, out } => metaemu_core::ghidra_export::export(&UpdateImage::open(&update)?, &out),
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
+            let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
+            let cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
             if wifi || !net_fwd.is_empty() {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;

@@ -25,7 +25,8 @@
 //! SPACE is `-` for the resident image or the name of a load overlay. Numbers
 //! are hexadecimal without a prefix. WIDEOFF locates one bit per slot, LSB first.
 
-use crate::fs2340::{Cmd, Manifest, RAM_WINDOWS};
+use crate::fs2340::RAM_WINDOWS;
+use crate::fs2340_image::{Chain, Command, UpdateImage};
 use crate::isa::minim;
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
@@ -93,32 +94,25 @@ struct Image {
 }
 
 impl Image {
-    fn load(dir: &Path, file: &str) -> Result<Self> {
-        let bin = std::fs::read(dir.join(file)).with_context(|| format!("reading {file}"))?;
-        let commands = std::fs::read(dir.join(file.replace(".bin", ".commands.json")))?;
-        let commands: Vec<Cmd> = serde_json::from_slice(&commands)?;
+    fn load(chain: &Chain) -> Result<Self> {
         let windows = RAM_WINDOWS.iter().map(|w| vec![0; w.1 as usize]).collect();
         let mut image = Image { windows, records: Vec::new(), startup: None };
         let mut module = String::new();
-        for c in commands {
-            match c.tag {
-                16 => module = c.module.unwrap_or_default(),
-                3 => image.startup = c.words,
-                0 | 4 => {
-                    let address = c.address.context("loader record without address")?;
-                    let size = c.size.context("loader record without size")?;
-                    let target = image.slice_mut(address, size)?;
-                    if c.tag == 0 {
-                        let offset = c.data_offset.context("load without data offset")? as usize;
-                        let data = bin.get(offset..offset + size as usize);
-                        target.copy_from_slice(data.context("load data outside the chain")?);
-                    } else {
-                        let pattern = c.value.unwrap_or(0).to_le_bytes();
-                        target.iter_mut().enumerate().for_each(|(i, b)| *b = pattern[i % 4]);
-                    }
-                    image.records.push((address, size, module.clone()));
+        for command in &chain.commands {
+            match command {
+                Command::Module(name) => module = name.clone(),
+                Command::Startup(words) => image.startup = Some(words.clone()),
+                Command::Load { address, data } => {
+                    let size = data.len() as u32;
+                    image.slice_mut(*address, size)?.copy_from_slice(&chain.data[data.clone()]);
+                    image.records.push((*address, size, module.clone()));
                 }
-                _ => {}
+                Command::Fill { address, size, value } => {
+                    let pattern = value.to_le_bytes();
+                    image.slice_mut(*address, *size)?.iter_mut().enumerate().for_each(|(i, b)| *b = pattern[i % 4]);
+                    image.records.push((*address, *size, module.clone()));
+                }
+                Command::Setup(_) => {}
             }
         }
         Ok(image)
@@ -192,15 +186,14 @@ fn expand(text: &[u8], bytes: &mut Vec<u8>) -> usize {
     offset
 }
 
-/// Write `fs2340.bin` and `fs2340.map` for `extracted` into `out`.
-pub fn export(extracted: &Path, out: &Path) -> Result<()> {
-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(extracted.join("manifest.json"))?)?;
+/// Write `fs2340.bin` and `fs2340.map` for `update` into `out`.
+pub fn export(update: &UpdateImage, out: &Path) -> Result<()> {
     let mut bytes: Vec<u8> = Vec::new();
     let mut map = String::new();
     let mut resident = Vec::new();
 
-    for (index, chain) in manifest.chains.iter().enumerate() {
-        let image = Image::load(extracted, &chain.file)?;
+    for (index, chain) in update.chains.iter().enumerate() {
+        let image = Image::load(chain)?;
         let space = if index == 0 {
             let words = image.startup.as_ref().filter(|w| w.len() == 8).context("no startup record")?;
             writeln!(map, "entry {:x} T0_start", words[6])?;

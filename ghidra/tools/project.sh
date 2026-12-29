@@ -56,7 +56,7 @@ private_copy() {
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
   build)
-    [ -d "$root/export" ] || { echo "first run: metaemu-cli export-ghidra --extracted DIR --out $root/export" >&2; exit 1; }
+    [ -d "$root/export" ] || { echo "first run: metaemu-cli export-ghidra UPDATE.isu.bin --out $root/export" >&2; exit 1; }
     settings
     exec 9>"$root/project.lock"; flock 9
     [ ! -e "$root/project" ] || { echo "$root/project exists; move it away first" >&2; exit 1; }
