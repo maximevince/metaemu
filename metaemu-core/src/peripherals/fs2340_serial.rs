@@ -25,6 +25,17 @@ const ADDRESS_SPACE: usize = 0x0100_0000;
 const SECTOR_SIZE: usize = 4096;
 const PAGE_SIZE: usize = 256;
 
+/// The boot loader area is not part of an update. The application needs one word
+/// of it: the overlay loader (b20009b8) takes the flash address of the block
+/// index ("enco") from offset 8. Supply it when the area is blank.
+fn write_boot_header(flash: &mut [u8], update: &Range<usize>) {
+    // The index follows the 128-byte image name.
+    let index = update.start + 0x80;
+    if flash[..16].iter().all(|&b| b == 0xff) && flash.get(index..index + 4) == Some(b"enco") {
+        flash[8..12].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+}
+
 enum FlashRead {
     OpenBus,
     Status,
@@ -62,6 +73,7 @@ impl Fs2340Serial {
             contents[range.clone()].copy_from_slice(&window.bytes);
             range
         });
+        write_boot_header(&mut contents, &supplied);
         Self {
             base,
             irq_line,
@@ -94,6 +106,7 @@ impl Fs2340Serial {
         );
         let same = self.flash[self.supplied.clone()] == bytes[self.supplied.clone()];
         self.flash.copy_from_slice(bytes);
+        write_boot_header(&mut self.flash, &self.supplied);
         Ok(same)
     }
 
@@ -329,5 +342,21 @@ mod tests {
         serial.flash_command(&[0x06]);
         serial.flash_command(&[0x20, 0x3d, 0, 0]);
         assert_eq!((serial.flash_writes, serial.flash()[0x3d0000]), (1, 0xff));
+    }
+    #[test]
+    fn supplies_the_block_index_address() {
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut bytes = vec![0; 0x90];
+        bytes[0x80..0x84].copy_from_slice(b"enco");
+        let mut serial = Fs2340Serial::new(0x0201_6500, 92, irq, Some(FlashWindow { base: 0x12000, bytes }));
+        assert_eq!(serial.flash()[8..12], 0x12080u32.to_le_bytes());
+        // A saved flash without the word gets it, a dump keeps its own header.
+        let mut state = serial.flash().to_vec();
+        state[..16].fill(0xff);
+        serial.replace_flash(&state).unwrap();
+        assert_eq!(serial.flash()[8..12], 0x12080u32.to_le_bytes());
+        state[..16].fill(0x55);
+        serial.replace_flash(&state).unwrap();
+        assert_eq!(serial.flash()[..16], [0x55; 16]);
     }
 }
