@@ -5067,14 +5067,14 @@ impl MetaCpu {
     /// backend must call whenever it has frames for the radio, or None if
     /// this board has no WiFi chip.
     pub fn attach_wifi(&self, backend: Arc<dyn crate::peripherals::ksz8851::EthBackend>) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let p = self.memory.get_peripheral(crate::peripherals::dw_mmc::DW_MMC_BASE)?;
+        let p = self.memory.get_peripheral(crate::peripherals::dw_mmc::host_base(self.memory.fs2340))?;
         let mut mmc = p.lock().unwrap();
         let host = mmc.as_any_mut().downcast_mut::<crate::peripherals::dw_mmc::DwMmc>()?;
         let pending = host.net_pending.clone();
         let dev = host.sdio_dev.as_mut()?;
         dev.backend = Some(backend);
         dev.fw_ready = true;
-        eprintln!("[WIFI] sd8782 attached to network backend");
+        eprintln!("[WIFI] {} attached to network backend", dev.chip_name());
         // Called from the network thread: only flag the work, the emulation
         // thread pulls the frames in DwMmc::bus_poll (no cross-thread locking).
         Some(Arc::new(move || pending.store(true, std::sync::atomic::Ordering::Release)))

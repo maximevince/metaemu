@@ -457,6 +457,19 @@ enum Commands {
         /// Dump register state on stop
         #[arg(long)]
         dump_regs: bool,
+
+        /// Connect the emulated access point to the user-mode network
+        /// (off by default: the radio can join, but nothing answers)
+        #[arg(long)]
+        wifi: bool,
+
+        /// Forward a host port to the radio, e.g. tcp:8080:80 (repeatable, implies --wifi)
+        #[arg(long = "net-fwd", value_name = "RULE")]
+        net_fwd: Vec<String>,
+
+        /// Log DHCP, DNS and connections of the user-mode network
+        #[arg(long)]
+        net_verbose: bool,
     },
 }
 
@@ -484,10 +497,14 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
             )?;
+            if wifi || !net_fwd.is_empty() {
+                let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
+                metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+            }
             if let Some(dir) = &panel_dir { std::fs::create_dir_all(dir)?; }
             // A picture counts once it is unchanged between two checks: the
             // firmware redraws in several transfers.
