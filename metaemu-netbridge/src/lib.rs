@@ -381,7 +381,15 @@ impl Stack {
 
     fn guest_syn(&mut self, src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) {
         let key = (src, sport, dst, dport);
-        if self.conns.values().any(|c| c.key == Some(key)) { return; }
+        if let Some((&id, c)) = self.conns.iter().find(|(_, c)| c.key == Some(key)) {
+            // A repeated SYN, unless the connection was already open: then the
+            // radio restarted and uses the same port again.
+            let state = self.sockets.get::<tcp::Socket>(c.handle).state();
+            if matches!(state, tcp::State::Listen | tcp::State::SynReceived) { return; }
+            let c = self.conns.remove(&id).expect("just found");
+            self.sockets.remove(c.handle);
+            self.log(|| format!("{} dropped, the radio opened it again", c.desc));
+        }
         let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BUF]), tcp::SocketBuffer::new(vec![0; TCP_BUF]));
         s.set_nagle_enabled(false);
         s.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
