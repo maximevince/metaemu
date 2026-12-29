@@ -36,6 +36,8 @@ macro_rules! env_val { ($n:literal) => {{
 mod hle;
 #[path = "cdmcu.rs"]
 mod cdmcu;
+#[path = "debugger.rs"]
+pub mod debugger;
 #[cfg(all(test, feature = "jit"))]
 #[path = "jit_test.rs"]
 mod jit_test;
@@ -702,6 +704,8 @@ pub struct MetaCpu {
     hle: hle::HleState,
     /// CD-drive MCU on the ROM UART link (cdmcu.rs).
     cdmcu: cdmcu::CdMcu,
+    /// Watchpoints and controlled execution (debugger.rs).
+    dbg: debugger::DebugState,
 }
 
 /// Line buffer for METAEMU_TRACE_STRINGS serial byte capture.
@@ -1064,6 +1068,7 @@ impl MetaCpu {
             uxx_rq: 0x8000_0000,
             hle: Default::default(),
             cdmcu: Default::default(),
+            dbg: Default::default(),
             pc_write_log: std::env::var("METAEMU_TRACE_PC").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).map(|p| (p, Vec::new())),
             stop_rom: std::env::var("METAEMU_STOP_ROM").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
         }
@@ -1563,6 +1568,7 @@ impl MetaCpu {
         true
     }
     fn ld8(&mut self, a: u32) -> Result<u32, String> {
+        if self.dbg.watching { self.debug_access(a, 1, None); }
         match self.memory.read8(a) { Ok(v) => Ok(v as u32), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, None); Ok(0) } Err(e) => Err(e.to_string()) }
     }
     /// TXUXXRXRQ request: DREADY(31) RDnWR(16) thread(13:12) reg(8:4) unit(3:0).
@@ -1598,6 +1604,7 @@ impl MetaCpu {
         } else { None }
     }
     fn ld32(&mut self, a: u32) -> Result<u32, String> {
+        if self.dbg.watching { self.debug_access(a, 4, None); }
         if a == 0x0480_FFF0 { return Ok(self.uxx_dt); }
         if a == 0x0480_FFF8 { return Ok(self.uxx_rq); }
         if let Some((t, r)) = Self::uct_reg(a) {
@@ -1626,6 +1633,7 @@ impl MetaCpu {
         }
     }
     fn st8(&mut self, a: u32, v: u32) -> Result<(), String> {
+        if self.dbg.watching { self.debug_access(a, 1, Some(v & 0xff)); }
         if !self.watch.is_empty() { self.watch_hit(a, v, 1); }
         match self.memory.write8(a, v as u8) { Ok(()) => Ok(()), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, Some(v)); Ok(()) } Err(e) => Err(e.to_string()) }
     }
@@ -1642,6 +1650,7 @@ impl MetaCpu {
         if s.len() >= 3 { Some(s) } else { None }
     }
     fn st32(&mut self, a: u32, v: u32) -> Result<(), String> {
+        if self.dbg.watching { self.debug_access(a, 4, Some(v)); }
         if let Some((pc, log)) = self.pc_write_log.as_mut() { if *pc == self.threads[self.active_thread as usize].regs.pc { log.push((self.instruction_count, a, v)); } }
         // METAEMU_TRACE_STRINGS: imageA passes message strings by value to its
         // front-panel write helper (FUN_e0000a30); log the string argument.
@@ -2500,7 +2509,8 @@ impl MetaCpu {
         }
         }
         if !pc_flagged {} else if let Some(bp) = self.breakpoints.get_mut(&pc) {
-            if bp.enabled && !self.single_step {
+            // Not inside a nested `guest_call`, which cannot be stopped.
+            if bp.enabled && !self.single_step && self.pinned.is_none() {
                 bp.hit_count += 1;
                 self.stop_reason = StopReason::Breakpoint;
                 return Ok(self.stop_reason);

@@ -15,6 +15,7 @@ pub mod config;
 pub mod cpu;
 pub mod flash;
 pub mod fs2340;
+pub mod gdb;
 pub mod hw;
 pub mod hwdetect;
 pub mod isa;
