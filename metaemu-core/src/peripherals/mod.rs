@@ -42,6 +42,7 @@ pub(crate) mod fs2340_serial;
 pub(crate) mod fs2340_panel;
 pub(crate) mod fs2340_dma;
 pub(crate) mod fs2340_rtc;
+pub(crate) mod fs2340_i2c;
 mod debug_uart;
 mod fsfs;
 mod usb;

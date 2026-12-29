@@ -11,7 +11,7 @@ use crate::hw::keytable::{self, KeyTable};
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::{
-    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, usb_host_fat32::MscDevice,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, fs2340_i2c::Fs2340I2c, usb_host_fat32::MscDevice,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -175,7 +175,7 @@ pub fn load_fs2340_with_flash(
     let mut wlan_host = DwMmc::new_fs2340(irq.clone(), gpio.clone());
     wlan_host.attach_sdio(Sd8782::new_sd8977());
     let adc = Arc::new(Mutex::new(Fs2340Adc::new(irq.clone())));
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 14] = [
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 15] = [
         Arc::new(Mutex::new(IrqShare(irq.clone()))),
         Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
         Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
@@ -187,6 +187,7 @@ pub fn load_fs2340_with_flash(
         Arc::new(Mutex::new(Fs2340Startup::default())),
         Arc::new(Mutex::new(Fs2340Usb::new(irq.clone()))),
         Arc::new(Mutex::new(Fs2340Rtc::new(irq.clone()))),
+        Arc::new(Mutex::new(Fs2340I2c::new(irq.clone()))),
         Arc::new(Mutex::new(wlan_host)),
         gpio,
         Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),

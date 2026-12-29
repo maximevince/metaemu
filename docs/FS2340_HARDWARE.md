@@ -32,7 +32,7 @@ of the controller at 0x04820000.
 | Real-time clock | 0x02015100 | 109 | modelled |
 | Watchdog and soft reset | 0x02015000 | - | unmapped; a reboot request hangs |
 | Always-on GPIO 0-4 | 0x02015500 | 73 | unmapped |
-| I2C master | 0x02013200 | 93 | unmapped; every transfer fails |
+| I2C master and amplifier | 0x02013200 | 93 | modelled; the amplifier settings have no effect on sound |
 | USB OTG controller, host mode | 0x02020000 | 96 | modelled, with a USB stick made from a folder |
 | Audio ports and DMA | 0x02013800, 0x02013a00, 0x02013e00, 0x02014000 | - | separate work |
 | DAB/FM front end | 0x02017000, 0x02055600, 0x0207f000, 0x02006000 | - | unmapped |
@@ -127,15 +127,17 @@ GPIO output. The picture does not show it today. No LED controller was found.
 
 ## I2C, 0x02013200
 
-Proven. Driver b21ad668-b21ae658, IRQ 29, the serial control bus that
-`peripherals/scb.rs` models for the older module. Only one slave is
+Proven. Driver b21ad668-b21ae658, IRQ 29. Only one slave is
 addressed: 7-bit address 0x1c, from b200a388, as two-byte register writes.
 Register 6 gets 0x40 or 0x41 and register 7 a level. This fits the mute and
 master volume registers of an ST STA33x/STA35x class D amplifier (inferred).
 
-Status bits 0 and 2 (SCL and SDA) read 0, so the driver sees a stuck bus.
-Each write ends in error 5 after ten attempts. The retries start at
-757.7 M instructions and cost time, but nothing else depends on them.
+Modelled in `peripherals/fs2340_i2c.rs`. The register layout is that of the
+public Linux driver i2c-img-scb, not of `scb.rs`. The bus is idle, the
+amplifier is a plain register file, and transfers take no time. The firmware
+now completes its set-up of about 130 registers at boot. Before, status bits
+0 and 2 (SCL and SDA) read 0, and each write failed after ten attempts.
+Volume and mute are stored but not applied to the sound output.
 
 ## USB host, 0x02020000
 
