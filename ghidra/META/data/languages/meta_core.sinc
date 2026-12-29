@@ -1,0 +1,689 @@
+# Integer core instructions.
+
+# The expanded word is 4 bytes; compact two-halfword instructions occupy 8.
+:^instruction is phase=0 & wide=0 & instruction [ phase = 1; ] { }
+:^instruction is phase=0 & wide=1 & ((word & instruction) ; pad32) [ phase = 1; ] { }
+
+with : phase=1 {
+
+# ---- Data unit ALU: ADD SUB AND OR XOR ----
+# SLEIGH only sees the bits that all rows of a subtable share, so the
+# instructions repeat the opcode condition. Bit 27 sets the flags. The result tables compute flags before the
+# instruction writes its destination, which may be one of the sources.
+
+aluop: "ADD" is major=0 & b27=0 { }
+aluop: "ADDS" is major=0 & b27=1 { }
+aluop: "SUB" is major=1 & b27=0 { }
+aluop: "SUBS" is major=1 & b27=1 { }
+aluop: "AND" is major=2 & b27=0 { }
+aluop: "ANDS" is major=2 & b27=1 { }
+aluop: "OR" is major=3 & b27=0 { }
+aluop: "ORS" is major=3 & b27=1 { }
+aluop: "XOR" is major=4 & b27=0 { }
+aluop: "XORS" is major=4 & b27=1 { }
+
+
+# Two registers.
+alu_rr: D14,D9o is major=0 & b27=0 & D14 & D9o { local r = D14 + D9o; export r; }
+alu_rr: D14,D9o is major=0 & b27=1 & D14 & D9o { local r = D14 + D9o; addflags(D14, D9o); export r; }
+alu_rr: D14,D9o is major=1 & b27=0 & D14 & D9o { local r = D14 - D9o; export r; }
+alu_rr: D14,D9o is major=1 & b27=1 & D14 & D9o { local r = D14 - D9o; subflags(D14, D9o); export r; }
+alu_rr: D14,D9o is major=2 & b27=0 & D14 & D9o { local r = D14 & D9o; export r; }
+alu_rr: D14,D9o is major=2 & b27=1 & D14 & D9o { local r = D14 & D9o; logicflags(r); export r; }
+alu_rr: D14,D9o is major=3 & b27=0 & D14 & D9o { local r = D14 | D9o; export r; }
+alu_rr: D14,D9o is major=3 & b27=1 & D14 & D9o { local r = D14 | D9o; logicflags(r); export r; }
+alu_rr: D14,D9o is major=4 & b27=0 & D14 & D9o { local r = D14 ^ D9o; export r; }
+alu_rr: D14,D9o is major=4 & b27=1 & D14 & D9o { local r = D14 ^ D9o; logicflags(r); export r; }
+
+# Register and 8-bit immediate.
+alu_r8: D14,I8 is major=0 & b27=0 & D14 & I8 { local r = D14 + I8; export r; }
+alu_r8: D14,I8 is major=0 & b27=1 & D14 & I8 { local r = D14 + I8; addflags(D14, I8); export r; }
+alu_r8: D14,I8 is major=1 & b27=0 & D14 & I8 { local r = D14 - I8; export r; }
+alu_r8: D14,I8 is major=1 & b27=1 & D14 & I8 { local r = D14 - I8; subflags(D14, I8); export r; }
+alu_r8: D14,I8 is major=2 & b27=0 & D14 & I8 { local r = D14 & I8; export r; }
+alu_r8: D14,I8 is major=2 & b27=1 & D14 & I8 { local r = D14 & I8; logicflags(r); export r; }
+alu_r8: D14,I8 is major=3 & b27=0 & D14 & I8 { local r = D14 | I8; export r; }
+alu_r8: D14,I8 is major=3 & b27=1 & D14 & I8 { local r = D14 | I8; logicflags(r); export r; }
+alu_r8: D14,I8 is major=4 & b27=0 & D14 & I8 { local r = D14 ^ I8; export r; }
+alu_r8: D14,I8 is major=4 & b27=1 & D14 & I8 { local r = D14 ^ I8; logicflags(r); export r; }
+
+# 16-bit immediate: plain, top half, or with the other half all ones. Words
+# with both low bits set are DSP instructions, except in the address units.
+half: "" is b2=0 & b0=0 { }
+half: "T" is b2=0 & b0=1 { }
+half: "MB" is b2=1 & b0=0 { }
+half: "MT" is b2=1 & b0=1 { }
+I16h: I16 is b2=0 & b0=0 & I16 { export I16; }
+I16h: I16t is b2=0 & b0=1 & b1=0 & I16t { export I16t; }
+I16h: I16mb is b2=1 & b0=0 & I16mb { export I16mb; }
+I16h: I16mt is b2=1 & b0=1 & b1=0 & I16mt { export I16mt; }
+
+alu_ri: D19,I16h is major=0 & b27=0 & D19 & I16h { local r = D19 + I16h; export r; }
+alu_ri: D19,I16h is major=0 & b27=1 & D19 & I16h { local r = D19 + I16h; addflags(D19, I16h); export r; }
+alu_ri: D19,I16h is major=1 & b27=0 & D19 & I16h { local r = D19 - I16h; export r; }
+alu_ri: D19,I16h is major=1 & b27=1 & D19 & I16h { local r = D19 - I16h; subflags(D19, I16h); export r; }
+alu_ri: D19,I16h is major=2 & b27=0 & D19 & I16h { local r = D19 & I16h; export r; }
+alu_ri: D19,I16h is major=2 & b27=1 & D19 & I16h { local r = D19 & I16h; logicflags(r); export r; }
+alu_ri: D19,I16h is major=3 & b27=0 & D19 & I16h { local r = D19 | I16h; export r; }
+alu_ri: D19,I16h is major=3 & b27=1 & D19 & I16h { local r = D19 | I16h; logicflags(r); export r; }
+alu_ri: D19,I16h is major=4 & b27=0 & D19 & I16h { local r = D19 ^ I16h; export r; }
+alu_ri: D19,I16h is major=4 & b27=1 & D19 & I16h { local r = D19 ^ I16h; logicflags(r); export r; }
+
+:^aluop D19,alu_rr is (major=0 | major=1) & b26=0 & b25=0 & z2_8=0 & aluop & D19 & alu_rr { D19 = alu_rr; }
+:^aluop D19,alu_rr is (major=2 | major=3 | major=4) & b26=0 & b25=0 & z1_8=0 & aluop & D19 & alu_rr { D19 = alu_rr; }
+:^aluop^half D19,alu_ri is (b0=0 | low2=1) & (major=0 | major=1) & b26=0 & b25=1 & b2=0 & aluop & half & D19 & alu_ri { D19 = alu_ri; }
+:^aluop^half D19,alu_ri is (b0=0 | low2=1) & (major=2 | major=3 | major=4) & b26=0 & b25=1 & aluop & half & D19 & alu_ri { D19 = alu_ri; }
+
+:^aluop^cond W19u5,alu_rr is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=0 & aluop & cond & W19u5 & alu_rr {
+  build cond; build alu_rr; W19u5 = alu_rr;
+}
+:^aluop^cond "PC",alu_rr is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=0 & aluop & cond & u5=5 & n19=0 & alu_rr {
+  build cond; build alu_rr; goto [alu_rr];
+}
+:^aluop^cond D19,alu_r8 is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=1 & b5=0 & b0=0 & aluop & cond & D19 & alu_r8 {
+  build cond; build alu_r8; D19 = alu_r8;
+}
+# "ca" forms: unconditional, any destination unit.
+:^aluop W19u1,alu_r8 is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=1 & b5=1 & b0=0 & aluop & W19u1 & alu_r8 { W19u1 = alu_r8; }
+:^aluop "PC",alu_r8 is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=1 & b5=1 & b0=0 & aluop & u1=5 & n19=0 & alu_r8 { goto [alu_r8]; }
+
+# With bit 2 set, ADD and SUB ignore the first source.
+:MOV D19,D9o is op25=0x00 & z2_8=1 & D19 & D9o { D19 = D9o; }
+:MOVS D19,D9o is op25=0x04 & z2_8=1 & D19 & D9o { local r = D9o; logicflags(r); D19 = r; }
+:MOV D19,I16 is op25=0x01 & b2=1 & b0=0 & D19 & I16 { D19 = I16; }
+:MOVS D19,I16 is op25=0x05 & b2=1 & b0=0 & D19 & I16 { D19 = I16; logicflags(I16); }
+:MOVT Dhi,I16t is op25=0x01 & b2=1 & low2=1 & Dhi & I16t { Dhi = I16t; }
+:MOVST D19,I16t is op25=0x05 & b2=1 & low2=1 & D19 & I16t { D19 = I16t; logicflags(I16t); }
+:NEG D19,D9o is op25=0x08 & z2_8=1 & D19 & D9o { D19 = -D9o; }
+:NEGS D19,D9o is op25=0x0c & z2_8=1 & D19 & D9o { local r = D9o; negflags(r); D19 = -r; }
+:NEG D19,I16 is op25=0x09 & b2=1 & b0=0 & D19 & I16 { D19 = -I16; }
+:NEGS D19,I16 is op25=0x0d & b2=1 & b0=0 & D19 & I16 { D19 = -I16; negflags(I16); }
+:NEGT D19,I16t is op25=0x09 & b2=1 & low2=1 & D19 & I16t { D19 = -I16t; }
+:NEGST D19,I16t is op25=0x0d & b2=1 & low2=1 & D19 & I16t { D19 = -I16t; negflags(I16t); }
+
+# ---- Address unit ALU ----
+
+addrop: "ADD" is b27=0 { }
+addrop: "SUB" is b27=1 { }
+
+addr_rr: A14,A9o is b27=0 & A14 & A9o { local r = A14 + A9o; export r; }
+addr_rr: A14,A9o is b27=1 & A14 & A9o { local r = A14 - A9o; export r; }
+addr_r8: A14,I8 is b27=0 & A14 & I8 { local r = A14 + I8; export r; }
+addr_r8: A14,I8 is b27=1 & A14 & I8 { local r = A14 - I8; export r; }
+
+:^addrop A19,addr_rr is major=8 & b26=0 & b25=0 & z2_8=0 & addrop & A19 & addr_rr { A19 = addr_rr; }
+:^addrop^cond W19u5,addr_rr is major=8 & b26=1 & b25=0 & addrop & cond & W19u5 & addr_rr {
+  build cond; build addr_rr; W19u5 = addr_rr;
+}
+:^addrop^cond "PC",addr_rr is major=8 & b26=1 & b25=0 & addrop & cond & u5=5 & n19=0 & addr_rr {
+  build cond; build addr_rr; goto [addr_rr];
+}
+:^addrop^cond A19,addr_r8 is major=8 & b26=1 & b25=1 & b5=0 & b0=0 & addrop & cond & A19 & addr_r8 {
+  build cond; build addr_r8; A19 = addr_r8;
+}
+:^addrop W19u1,addr_r8 is major=8 & b26=1 & b25=1 & b5=1 & b0=0 & addrop & W19u1 & addr_r8 { W19u1 = addr_r8; }
+:^addrop "PC",addr_r8 is major=8 & b26=1 & b25=1 & b5=1 & b0=0 & addrop & u1=5 & n19=0 & addr_r8 { goto [addr_r8]; }
+
+# RA as destination: the result is the address of a load that the read
+# pipeline starts.
+:^aluop^cond ra_19,alu_rr is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=0 & aluop & cond & u5=6 & ra_19 & n19 & alu_rr {
+  build cond; build alu_rr; rd_issue(alu_rr, n19:1);
+}
+:^aluop ra_19,alu_r8 is (major=0 | major=1 | major=2 | major=3 | major=4) & b26=1 & b25=1 & b5=1 & b0=0 & aluop & u1=6 & ra_19 & n19 & alu_r8 {
+  rd_issue(alu_r8, n19:1);
+}
+:^addrop^cond ra_19,addr_rr is major=8 & b26=1 & b25=0 & addrop & cond & u5=6 & ra_19 & n19 & addr_rr {
+  build cond; build addr_rr; rd_issue(addr_rr, n19:1);
+}
+:^addrop ra_19,addr_r8 is major=8 & b26=1 & b25=1 & b5=1 & b0=0 & addrop & u1=6 & ra_19 & n19 & addr_r8 {
+  rd_issue(addr_r8, n19:1);
+}
+
+:ADD A19,A19s,I16 is op25=0x41 & b2=0 & b0=0 & A19 & A19s & I16 { A19 = A19 + I16; }
+:ADDT A19,A19s,I16t is op25=0x41 & b2=0 & b0=1 & A19 & A19s & I16t { A19 = A19 + I16t; }
+:SUB A19,A19s,I16 is op25=0x45 & b2=0 & b0=0 & A19 & A19s & I16 { A19 = A19 - I16; }
+:SUBT A19,A19s,I16t is op25=0x45 & b2=0 & b0=1 & A19 & A19s & I16t { A19 = A19 - I16t; }
+# Bit 23 replaces the source register by the current PC.
+:ADD A19c,CPC,I16 is op25=0x41 & b2=0 & b0=0 & b23=1 & A19c & CPC & I16 { A19c = CPC + I16; }
+:ADDT A19c,CPC,I16t is op25=0x41 & b2=0 & b0=1 & b23=1 & A19c & CPC & I16t { A19c = CPC + I16t; }
+:SUB A19c,CPC,I16 is op25=0x45 & b2=0 & b0=0 & b23=1 & A19c & CPC & I16 { A19c = CPC - I16; }
+:SUBT A19c,CPC,I16t is op25=0x45 & b2=0 & b0=1 & b23=1 & A19c & CPC & I16t { A19c = CPC - I16t; }
+
+:MOV A19,A9o is op25=0x40 & z2_8=1 & A19 & A9o { A19 = A9o; }
+:MOV A19,I16 is op25=0x41 & b2=1 & b0=0 & A19 & I16 { A19 = I16; }
+:MOVT Ahi,I16t is op25=0x41 & b2=1 & b0=1 & Ahi & I16t { Ahi = I16t; }
+:NEG A19,A9o is op25=0x44 & z2_8=1 & A19 & A9o { A19 = -A9o; }
+:NEG A19,I16 is op25=0x45 & b2=1 & b0=0 & A19 & I16 { A19 = -I16; }
+:NEGT A19,I16t is op25=0x45 & b2=1 & b0=1 & A19 & I16t { A19 = -I16t; }
+
+# ---- Shifts ----
+
+shop: "LSL" is b27=0 & shiftop=0 { }
+shop: "LSR" is b27=0 & shiftop=1 { }
+shop: "ASL" is b27=0 & shiftop=2 { }
+shop: "ASR" is b27=0 & shiftop=3 { }
+shop: "LSLS" is b27=1 & shiftop=0 { }
+shop: "LSRS" is b27=1 & shiftop=1 { }
+shop: "ASLS" is b27=1 & shiftop=2 { }
+shop: "ASRS" is b27=1 & shiftop=3 { }
+
+# Only the low 5 bits of a register count are used.
+count: I5 is b25=1 & I5 { export I5; }
+count: D9 is b25=0 & D9 { local n = D9 & 31; export n; }
+
+# CF is the last bit shifted out, 0 for a zero count.
+shift: D14,count is b27=0 & b6=0 & D14 & count { local r = D14 << count; export r; }
+shift: D14,count is b27=0 & shiftop=1 & D14 & count { local r = D14 >> count; export r; }
+shift: D14,count is b27=0 & shiftop=3 & D14 & count { local r = D14 s>> count; export r; }
+shift: D14,count is b27=1 & b6=0 & D14 & count {
+  local r = D14 << count;
+  CF = (count != 0) && (((D14 >> (32 - count)) & 1) != 0);
+  VF = 0; resultflags(r); export r;
+}
+shift: D14,count is b27=1 & shiftop=1 & D14 & count {
+  local r = D14 >> count;
+  CF = (count != 0) && (((D14 >> (count - 1)) & 1) != 0);
+  VF = 0; resultflags(r); export r;
+}
+shift: D14,count is b27=1 & shiftop=3 & D14 & count {
+  local r = D14 s>> count;
+  CF = (count != 0) && (((D14 >> (count - 1)) & 1) != 0);
+  VF = 0; resultflags(r); export r;
+}
+
+:^shop D19,shift is major=5 & b26=0 & b8=0 & z0_4=0 & b5=0 & shop & D19 & shift { D19 = shift; }
+:^shop^cond D19,shift is major=5 & b26=1 & b8=0 & b5=0 & b0=0 & shop & cond & D19 & shift {
+  build cond; build shift; D19 = shift;
+}
+:^shop W19u1,shift is major=5 & b26=1 & b8=0 & b5=1 & shop & W19u1 & shift { W19u1 = shift; }
+:^shop "PC",shift is major=5 & b26=1 & b8=0 & b5=1 & shop & u1=5 & n19=0 & shift { goto [shift]; }
+
+# ---- Multiply ----
+# MULW takes the low 16 bits of both sources, unsigned.
+
+mulop: "MULW" is b6=0 { }
+mulop: "MULD" is b6=1 { }
+mul_rr: D14,D9o is b6=0 & D14 & D9o { local r = (D14 & 0xffff) * (D9o & 0xffff); export r; }
+mul_rr: D14,D9o is b6=1 & D14 & D9o { local r = D14 * D9o; export r; }
+mulop8: "MULW" is b0=0 { }
+mulop8: "MULD" is b0=1 { }
+mul_r8: D14,I8 is b0=0 & D14 & I8 { local r = (D14 & 0xffff) * I8; export r; }
+mul_r8: D14,I8 is b0=1 & D14 & I8 { local r = D14 * I8; export r; }
+
+:^mulop D19,mul_rr is op25=0x30 & z7_8=0 & b5=0 & z1_4=0 & mulop & D19 & mul_rr { D19 = mul_rr; }
+:^mulop^cond D19,mul_rr is op25=0x32 & z7_8=0 & b5=0 & mulop & cond & D19 & mul_rr {
+  build cond; build mul_rr; D19 = mul_rr;
+}
+:^mulop W19u1,mul_rr is op25=0x32 & z7_8=0 & b5=1 & mulop & W19u1 & mul_rr { W19u1 = mul_rr; }
+:^mulop8^cond D19,mul_r8 is op25=0x33 & b5=0 & mulop8 & cond & D19 & mul_r8 {
+  build cond; build mul_r8; D19 = mul_r8;
+}
+:^mulop8 W19u1,mul_r8 is op25=0x33 & b5=1 & mulop8 & W19u1 & mul_r8 { W19u1 = mul_r8; }
+:MULW D19,D19s,I16 is op25=0x31 & b2=0 & b0=0 & D19 & D19s & I16 { D19 = (D19 & 0xffff) * (I16 & 0xffff); }
+:MULWT D19,D19s,I16t is op25=0x31 & b2=0 & low2=1 & D19 & D19s & I16t { D19 = 0; }
+:MULD D19,D19s,I16 is op25=0x31 & b2=1 & b0=0 & D19 & D19s & I16 { D19 = D19 * I16; }
+:MULDT D19,D19s,I16t is op25=0x31 & b2=1 & low2=1 & D19 & D19s & I16t { D19 = D19 * I16t; }
+
+# ---- Compare, test and bit operations ----
+# MIN, MAX, FFB, NORM and ABS also set the flags of an implied compare.
+
+:CMP D14,D9o is op25=0x38 & n19=0 & z1_8=0 & D14 & D9o { subflags(D14, D9o); }
+:TST D14,D9o is op25=0x3c & n19=0 & z1_8=0 & D14 & D9o { logicflags(D14 & D9o); }
+:CMP^half D19,I16h is (b0=0 | low2=1) & op25=0x39 & half & D19 & I16h { subflags(D19, I16h); }
+:TST^half D19,I16h is (b0=0 | low2=1) & op25=0x3d & half & D19 & I16h { logicflags(D19 & I16h); }
+:CMP^cond D14,D9o is op25=0x3a & n19=0 & z5_8=0 & cond & D14 & D9o {
+  build cond; build D9o; subflags(D14, D9o);
+}
+:TST^cond D14,D9o is op25=0x3e & n19=0 & z5_8=0 & cond & D14 & D9o {
+  build cond; build D9o; logicflags(D14 & D9o);
+}
+:CMP^cond D14,I8 is op25=0x3b & n19=0 & b5=0 & cond & D14 & I8 { build cond; subflags(D14, I8); }
+:TST^cond D14,I8 is op25=0x3f & n19=0 & b5=0 & cond & D14 & I8 { build cond; logicflags(D14 & I8); }
+
+:MIN D19,D14,D9 is op25=0x38 & z0_8=0x20 & D19 & D14 & D9 {
+  local a = D14; local b = D9; subflags(a, b);
+  D19 = a; if (a s< b) goto inst_next; D19 = b;
+}
+:MAX D19,D14,D9 is op25=0x38 & z0_8=0x24 & D19 & D14 & D9 {
+  local a = D14; local b = D9; subflags(a, b);
+  D19 = a; if (a s> b) goto inst_next; D19 = b;
+}
+:NMIN D19,D14,D9 is op25=0x38 & z0_8=0x2c & D19 & D14 & D9 {
+  local a = D14; local b = D9; logicflags(a);
+  local n = lzcount(a ^ (a s>> 31)) - 1;
+  D19 = n; if (n s< b) goto inst_next; D19 = b;
+}
+:FFB D19,D14 is op25=0x38 & z0_13=0x04 & D19 & D14 {
+  local a = D14; logicflags(a); D19 = 31 - lzcount(a ^ (a s>> 31));
+}
+:NORM D19,D14 is op25=0x38 & z0_13=0x08 & D19 & D14 {
+  local a = D14; logicflags(a); D19 = lzcount(a ^ (a s>> 31)) - 1;
+}
+:ABS D19,D14 is op25=0x38 & z0_13=0x28 & D19 & D14 {
+  local a = D14; subflags(a, 0x80000000); local s = a s>> 31; D19 = (a ^ s) - s;
+}
+
+M19: d0_19 is b0=0 & d0_19 { export d0_19; }
+M19: d1_19 is b0=1 & d1_19 { export d1_19; }
+M14: d0_14 is b0=0 & d0_14 { export d0_14; }
+M14: d1_14 is b0=1 & d1_14 { export d1_14; }
+# BEXL names its result in the other data unit.
+M19l: d1_19 is b0=0 & d1_19 { export d1_19; }
+M19l: d0_19 is b0=1 & d0_19 { export d0_19; }
+M14l: d1_14 is b0=0 & d1_14 { export d1_14; }
+M14l: d0_14 is b0=1 & d0_14 { export d0_14; }
+
+macro byteswap(d, s) { d = (s << 24) | ((s & 0xff00) << 8) | ((s >> 8) & 0xff00) | (s >> 24); }
+
+:XSDB M19,M14 is op24=0xaa & z1_13=0x0 & M19 & M14 { M19 = sext(M14:1); }
+:XSDW M19,M14 is op24=0xaa & z1_13=0x1 & M19 & M14 { M19 = sext(M14:2); }
+:BEXD M19,M14 is op24=0xaa & z1_13=0x2 & M19 & M14 { local t:4; byteswap(t, M14); M19 = t; }
+:RTDW M19,M14 is op24=0xaa & z1_13=0x3 & M19 & M14 { M19 = (M14 << 16) | (M14 >> 16); }
+:XSDSB M19,M14 is op24=0xaa & z1_13=0x4 & M19 & M14 { M19 = sext(M14:1); logicflags(M19); }
+:XSDSW M19,M14 is op24=0xaa & z1_13=0x5 & M19 & M14 { M19 = sext(M14:2); logicflags(M19); }
+:BEXSD M19,M14 is op24=0xaa & z1_13=0x6 & M19 & M14 { local t:4; byteswap(t, M14); M19 = t; logicflags(t); }
+:RTDSW M19,M14 is op24=0xaa & z1_13=0x7 & M19 & M14 { M19 = (M14 << 16) | (M14 >> 16); logicflags(M19); }
+:BEXL M19l,M14 is op24=0xaa & z1_13=0xa & M19 & M19l & M14 & M14l {
+  local r0:4; local r1:4; byteswap(r0, M14); byteswap(r1, M14l); M19l = r0; M19 = r1;
+}
+:BEXSL M19l,M14 is op24=0xaa & z1_13=0xe & M19 & M19l & M14 & M14l {
+  local r0:4; local r1:4; byteswap(r0, M14); byteswap(r1, M14l); M19l = r0; M19 = r1; logicflags(r1);
+}
+
+# ---- Loads ----
+# The base register is updated before the loaded value is written.
+
+:GETB W19u1,mem is op24=0xc0 & W19u1 & mem { W19u1 = zext(*[ram]:1 mem); }
+:GETB W19u1,mem is op24=0xc2 & W19u1 & mem { W19u1 = zext(*[ram]:1 mem); }
+:GETW W19u1,mem is op24=0xc1 & W19u1 & mem { W19u1 = zext(*[ram]:2 mem); }
+:GETW W19u1,mem is op24=0xc3 & W19u1 & mem { W19u1 = zext(*[ram]:2 mem); }
+:GETD W19u1,mem is op24=0xc4 & W19u1 & mem { W19u1 = *[ram]:4 mem; }
+:GETD W19u1,mem is op24=0xc6 & W19u1 & mem { W19u1 = *[ram]:4 mem; }
+:GETD "PC",mem is op24=0xc4 & u1=5 & n19=0 & mem { local t = *[ram]:4 mem; goto [t]; }
+:GETD "PC",mem is op24=0xc6 & u1=5 & n19=0 & mem { local t = *[ram]:4 mem; goto [t]; }
+:GETL W19u1,Y19u1,mem is op24=0xc5 & W19u1 & Y19u1 & mem {
+  local a = mem; local t = *[ram]:4 a; Y19u1 = *[ram]:4 (a + 4); W19u1 = t;
+}
+:GETL W19u1,Y19u1,mem is op24=0xc7 & W19u1 & Y19u1 & mem {
+  local a = mem; local t = *[ram]:4 a; Y19u1 = *[ram]:4 (a + 4); W19u1 = t;
+}
+
+:GETB W19s3,memx is op24=0xa7 & size1=0 & W19s3 & memx { W19s3 = zext(*[ram]:1 memx); }
+:GETW W19s3,memx is op24=0xa7 & size1=1 & W19s3 & memx { W19s3 = zext(*[ram]:2 memx); }
+:GETD W19s3,memx is op24=0xa7 & size1=2 & W19s3 & memx { W19s3 = *[ram]:4 memx; }
+:GETL W19s3,Y19s3,memx is op24=0xa7 & size1=3 & W19s3 & Y19s3 & memx {
+  local a = memx; local t = *[ram]:4 a; Y19s3 = *[ram]:4 (a + 4); W19s3 = t;
+}
+
+# Loads into the read pipeline. RA* selects how the value is extracted.
+:MOVB ra_19,mem is (op24=0xc0 | op24=0xc2) & u1=6 & ra_19 & n19 & mem { rd_push(*[ram]:1 mem, n19:1); }
+:MOVW ra_19,mem is (op24=0xc1 | op24=0xc3) & u1=6 & ra_19 & n19 & mem { rd_push(*[ram]:2 mem, n19:1); }
+:MOVD ra_19,mem is (op24=0xc4 | op24=0xc6) & u1=6 & ra_19 & n19 & mem { rd_push(*[ram]:4 mem, n19:1); }
+:MOVL ra_19,mem is (op24=0xc5 | op24=0xc7) & u1=6 & ra_19 & n19 & mem { rd_push(*[ram]:8 mem, n19:1); }
+:MOVB ra_19,memx is op24=0xa6 & low5=0 & ra_19 & n19 & memx { rd_push(*[ram]:1 memx, n19:1); }
+:MOVB ra_19,memx is op24=0xa6 & low5=1 & ra_19 & n19 & memx { rd_push(*[ram]:1 memx, n19:1); }
+:MOVW ra_19,memx is op24=0xa6 & low5=2 & ra_19 & n19 & memx { rd_push(*[ram]:2 memx, n19:1); }
+:MOVW ra_19,memx is op24=0xa6 & low5=3 & ra_19 & n19 & memx { rd_push(*[ram]:2 memx, n19:1); }
+:MOVD ra_19,memx is op24=0xa6 & low5=4 & ra_19 & n19 & memx { rd_push(*[ram]:4 memx, n19:1); }
+:MOVD ra_19,memx is op24=0xa6 & low5=5 & ra_19 & n19 & memx { rd_push(*[ram]:4 memx, n19:1); }
+:MOVL ra_19,memx is op24=0xa6 & low5=6 & ra_19 & n19 & memx { rd_push(*[ram]:8 memx, n19:1); }
+:MOVL ra_19,memx is op24=0xa6 & low5=7 & ra_19 & n19 & memx { rd_push(*[ram]:8 memx, n19:1); }
+
+# ---- Stores ----
+# The value is read before the base register is updated.
+
+:SETB mem,S19u1 is (op24=0xb0 | op24=0xb2) & mem & S19u1 {
+  build S19u1; local v = S19u1; build mem; *[ram]:1 mem = v:1;
+}
+:SETW mem,S19u1 is (op24=0xb1 | op24=0xb3) & mem & S19u1 {
+  build S19u1; local v = S19u1; build mem; *[ram]:2 mem = v:2;
+}
+:SETD mem,S19u1 is (op24=0xb4 | op24=0xb6) & mem & S19u1 {
+  build S19u1; local v = S19u1; build mem; *[ram]:4 mem = v;
+}
+:SETL mem,W19u1,Y19u1 is (op24=0xb5 | op24=0xb7) & mem & W19u1 & Y19u1 {
+  local v = W19u1; local w = Y19u1; build mem; local a = mem; *[ram]:4 a = v; *[ram]:4 (a + 4) = w;
+}
+:SETL mem,RDpop64 is (op24=0xb5 | op24=0xb7) & u1=6 & mem & RDpop64 {
+  build RDpop64; build mem; *[ram]:8 mem = RDpop64;
+}
+
+:SETB memx,W19s3 is op24=0xa5 & size1=0 & W19s3 & memx { *[ram]:1 memx = W19s3:1; }
+:SETW memx,W19s3 is op24=0xa5 & size1=1 & W19s3 & memx { *[ram]:2 memx = W19s3:2; }
+:SETD memx,W19s3 is op24=0xa5 & size1=2 & W19s3 & memx { *[ram]:4 memx = W19s3; }
+:SETL memx,W19s3,Y19s3 is op24=0xa5 & size1=3 & W19s3 & Y19s3 & memx {
+  local a = memx; *[ram]:4 a = W19s3; *[ram]:4 (a + 4) = Y19s3;
+}
+
+baseptr: "["base"]" is base { export base; }
+
+:SETB^cond baseptr,S19u10 is op24=0xa4 & z7_8=0 & b9=0 & b0=0 & cond & baseptr & S19u10 {
+  build S19u10; build cond; *[ram]:1 baseptr = S19u10:1;
+}
+:SETW^cond baseptr,S19u10 is op24=0xa4 & z7_8=0 & b9=0 & b0=1 & cond & baseptr & S19u10 {
+  build S19u10; build cond; *[ram]:2 baseptr = S19u10:2;
+}
+:SETD^cond baseptr,S19u10 is op24=0xa4 & z7_8=0 & b9=1 & b0=0 & cond & baseptr & S19u10 {
+  build S19u10; build cond; *[ram]:4 baseptr = S19u10;
+}
+:SETL^cond baseptr,W19u10,Y19u10 is op24=0xa4 & z7_8=0 & b9=1 & b0=1 & cond & baseptr & W19u10 & Y19u10 {
+  build cond; *[ram]:4 baseptr = W19u10; *[ram]:4 (baseptr + 4) = Y19u10;
+}
+:SETL^cond baseptr,RDpop64 is op24=0xa4 & z7_8=0 & b9=1 & b0=1 & u10=6 & cond & baseptr & RDpop64 {
+  build RDpop64; build cond; *[ram]:8 baseptr = RDpop64;
+}
+
+# Linked access. TXDEFR reports whether the store happened.
+:LNKGETB W19s3,memlnk is op24=0xad & b7=1 & low3=0 & W19s3 & memlnk { link_set(memlnk); W19s3 = zext(*[ram]:1 memlnk); }
+:LNKGETW W19s3,memlnk is op24=0xad & b7=1 & low3=2 & W19s3 & memlnk { link_set(memlnk); W19s3 = zext(*[ram]:2 memlnk); }
+:LNKGETD W19s3,memlnk is op24=0xad & b7=1 & low3=4 & W19s3 & memlnk { link_set(memlnk); W19s3 = *[ram]:4 memlnk; }
+:LNKGETL W19s3,Y19s3,memlnk is op24=0xad & b7=1 & low3=6 & W19s3 & Y19s3 & memlnk {
+  local a = memlnk; link_set(a); W19s3 = *[ram]:4 a; Y19s3 = *[ram]:4 (a + 4);
+}
+:LNKSETB^cond baseptr,W19u10 is op24=0xa4 & z7_8=1 & b9=0 & b0=0 & cond & baseptr & W19u10 {
+  build cond; TXDEFR = link_ok(baseptr); *[ram]:1 baseptr = W19u10:1;
+}
+:LNKSETW^cond baseptr,W19u10 is op24=0xa4 & z7_8=1 & b9=0 & b0=1 & cond & baseptr & W19u10 {
+  build cond; TXDEFR = link_ok(baseptr); *[ram]:2 baseptr = W19u10:2;
+}
+:LNKSETD^cond baseptr,W19u10 is op24=0xa4 & z7_8=1 & b9=1 & b0=0 & cond & baseptr & W19u10 {
+  build cond; TXDEFR = link_ok(baseptr); *[ram]:4 baseptr = W19u10;
+}
+:LNKSETL^cond baseptr,W19u10,Y19u10 is op24=0xa4 & z7_8=1 & b9=1 & b0=1 & cond & baseptr & W19u10 & Y19u10 {
+  build cond; TXDEFR = link_ok(baseptr); *[ram]:4 baseptr = W19u10; *[ram]:4 (baseptr + 4) = Y19u10;
+}
+
+# ---- Multiple loads and stores ----
+# lsm_addr walks through memory; a table per mask bit moves one register.
+
+gd1: "" is rm1=0 { }
+gd1: ","L1 is rm1=1 & L1 { L1 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd2: "" is rm2=0 { }
+gd2: ","L2 is rm2=1 & L2 { L2 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd3: "" is rm3=0 { }
+gd3: ","L3 is rm3=1 & L3 { L3 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd4: "" is rm4=0 { }
+gd4: ","L4 is rm4=1 & L4 { L4 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd5: "" is rm5=0 { }
+gd5: ","L5 is rm5=1 & L5 { L5 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd6: "" is rm6=0 { }
+gd6: ","L6 is rm6=1 & L6 { L6 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+gd7: "" is rm7=0 { }
+gd7: ","L7 is rm7=1 & L7 { L7 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4; }
+
+gl1: "" is rm1=0 { }
+gl1: ","L1 is rm1=1 & L1 & P1 { L1 = *[ram]:4 lsm_addr; P1 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl2: "" is rm2=0 { }
+gl2: ","L2 is rm2=1 & L2 & P2 { L2 = *[ram]:4 lsm_addr; P2 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl3: "" is rm3=0 { }
+gl3: ","L3 is rm3=1 & L3 & P3 { L3 = *[ram]:4 lsm_addr; P3 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl4: "" is rm4=0 { }
+gl4: ","L4 is rm4=1 & L4 & P4 { L4 = *[ram]:4 lsm_addr; P4 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl5: "" is rm5=0 { }
+gl5: ","L5 is rm5=1 & L5 & P5 { L5 = *[ram]:4 lsm_addr; P5 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl6: "" is rm6=0 { }
+gl6: ","L6 is rm6=1 & L6 & P6 { L6 = *[ram]:4 lsm_addr; P6 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+gl7: "" is rm7=0 { }
+gl7: ","L7 is rm7=1 & L7 & P7 { L7 = *[ram]:4 lsm_addr; P7 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8; }
+
+sd1: "" is rm1=0 { }
+sd1: ","L1 is rm1=1 & L1 { *[ram]:4 lsm_addr = L1; lsm_addr = lsm_addr + 4; }
+sd2: "" is rm2=0 { }
+sd2: ","L2 is rm2=1 & L2 { *[ram]:4 lsm_addr = L2; lsm_addr = lsm_addr + 4; }
+sd3: "" is rm3=0 { }
+sd3: ","L3 is rm3=1 & L3 { *[ram]:4 lsm_addr = L3; lsm_addr = lsm_addr + 4; }
+sd4: "" is rm4=0 { }
+sd4: ","L4 is rm4=1 & L4 { *[ram]:4 lsm_addr = L4; lsm_addr = lsm_addr + 4; }
+sd5: "" is rm5=0 { }
+sd5: ","L5 is rm5=1 & L5 { *[ram]:4 lsm_addr = L5; lsm_addr = lsm_addr + 4; }
+sd6: "" is rm6=0 { }
+sd6: ","L6 is rm6=1 & L6 { *[ram]:4 lsm_addr = L6; lsm_addr = lsm_addr + 4; }
+sd7: "" is rm7=0 { }
+sd7: ","L7 is rm7=1 & L7 { *[ram]:4 lsm_addr = L7; lsm_addr = lsm_addr + 4; }
+
+sl1: "" is rm1=0 { }
+sl1: ","L1 is rm1=1 & L1 & P1 { *[ram]:4 lsm_addr = L1; *[ram]:4 (lsm_addr + 4) = P1; lsm_addr = lsm_addr + 8; }
+sl2: "" is rm2=0 { }
+sl2: ","L2 is rm2=1 & L2 & P2 { *[ram]:4 lsm_addr = L2; *[ram]:4 (lsm_addr + 4) = P2; lsm_addr = lsm_addr + 8; }
+sl3: "" is rm3=0 { }
+sl3: ","L3 is rm3=1 & L3 & P3 { *[ram]:4 lsm_addr = L3; *[ram]:4 (lsm_addr + 4) = P3; lsm_addr = lsm_addr + 8; }
+sl4: "" is rm4=0 { }
+sl4: ","L4 is rm4=1 & L4 & P4 { *[ram]:4 lsm_addr = L4; *[ram]:4 (lsm_addr + 4) = P4; lsm_addr = lsm_addr + 8; }
+sl5: "" is rm5=0 { }
+sl5: ","L5 is rm5=1 & L5 & P5 { *[ram]:4 lsm_addr = L5; *[ram]:4 (lsm_addr + 4) = P5; lsm_addr = lsm_addr + 8; }
+sl6: "" is rm6=0 { }
+sl6: ","L6 is rm6=1 & L6 & P6 { *[ram]:4 lsm_addr = L6; *[ram]:4 (lsm_addr + 4) = P6; lsm_addr = lsm_addr + 8; }
+sl7: "" is rm7=0 { }
+sl7: ","L7 is rm7=1 & L7 & P7 { *[ram]:4 lsm_addr = L7; *[ram]:4 (lsm_addr + 4) = P7; lsm_addr = lsm_addr + 8; }
+
+pd1: "" is rm1=0 { }
+pd1: ","L1 is rm1=1 & L1 { L1 = rd_pop(); }
+pd2: "" is rm2=0 { }
+pd2: ","L2 is rm2=1 & L2 { L2 = rd_pop(); }
+pd3: "" is rm3=0 { }
+pd3: ","L3 is rm3=1 & L3 { L3 = rd_pop(); }
+pd4: "" is rm4=0 { }
+pd4: ","L4 is rm4=1 & L4 { L4 = rd_pop(); }
+pd5: "" is rm5=0 { }
+pd5: ","L5 is rm5=1 & L5 { L5 = rd_pop(); }
+pd6: "" is rm6=0 { }
+pd6: ","L6 is rm6=1 & L6 { L6 = rd_pop(); }
+pd7: "" is rm7=0 { }
+pd7: ","L7 is rm7=1 & L7 { L7 = rd_pop(); }
+
+pl1: "" is rm1=0 { }
+pl1: ","L1 is rm1=1 & L1 & P1 { local t:8 = rd_pop64(); L1 = t:4; P1 = t(4); }
+pl2: "" is rm2=0 { }
+pl2: ","L2 is rm2=1 & L2 & P2 { local t:8 = rd_pop64(); L2 = t:4; P2 = t(4); }
+pl3: "" is rm3=0 { }
+pl3: ","L3 is rm3=1 & L3 & P3 { local t:8 = rd_pop64(); L3 = t:4; P3 = t(4); }
+pl4: "" is rm4=0 { }
+pl4: ","L4 is rm4=1 & L4 & P4 { local t:8 = rd_pop64(); L4 = t:4; P4 = t(4); }
+pl5: "" is rm5=0 { }
+pl5: ","L5 is rm5=1 & L5 & P5 { local t:8 = rd_pop64(); L5 = t:4; P5 = t(4); }
+pl6: "" is rm6=0 { }
+pl6: ","L6 is rm6=1 & L6 & P6 { local t:8 = rd_pop64(); L6 = t:4; P6 = t(4); }
+pl7: "" is rm7=0 { }
+pl7: ","L7 is rm7=1 & L7 & P7 { local t:8 = rd_pop64(); L7 = t:4; P7 = t(4); }
+
+qd1: "" is rm1=0 { }
+qd1: ","ra_19 is rm1=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd2: "" is rm2=0 { }
+qd2: ","ra_19 is rm2=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd3: "" is rm3=0 { }
+qd3: ","ra_19 is rm3=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd4: "" is rm4=0 { }
+qd4: ","ra_19 is rm4=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd5: "" is rm5=0 { }
+qd5: ","ra_19 is rm5=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd6: "" is rm6=0 { }
+qd6: ","ra_19 is rm6=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+qd7: "" is rm7=0 { }
+qd7: ","ra_19 is rm7=1 & ra_19 & n19 { rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4; }
+
+ql1: "" is rm1=0 { }
+ql1: ","ra_19 is rm1=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql2: "" is rm2=0 { }
+ql2: ","ra_19 is rm2=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql3: "" is rm3=0 { }
+ql3: ","ra_19 is rm3=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql4: "" is rm4=0 { }
+ql4: ","ra_19 is rm4=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql5: "" is rm5=0 { }
+ql5: ","ra_19 is rm5=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql6: "" is rm6=0 { }
+ql6: ","ra_19 is rm6=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+ql7: "" is rm7=0 { }
+ql7: ","ra_19 is rm7=1 & ra_19 & n19 { rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8; }
+
+:MGETD W19s3^gd1^gd2^gd3^gd4^gd5^gd6^gd7,"["base"++]" is op24=0xc8 & low3=0 & W19s3 & gd1 & gd2 & gd3 & gd4 & gd5 & gd6 & gd7 & base {
+  lsm_addr = base; W19s3 = *[ram]:4 lsm_addr; lsm_addr = lsm_addr + 4;
+  build gd1; build gd2; build gd3; build gd4; build gd5; build gd6; build gd7;
+  base = lsm_addr;
+}
+:MGETL W19s3^gl1^gl2^gl3^gl4^gl5^gl6^gl7,"["base"++]" is op24=0xc9 & low3=0 & W19s3 & Y19s3 & gl1 & gl2 & gl3 & gl4 & gl5 & gl6 & gl7 & base {
+  lsm_addr = base; W19s3 = *[ram]:4 lsm_addr; Y19s3 = *[ram]:4 (lsm_addr + 4); lsm_addr = lsm_addr + 8;
+  build gl1; build gl2; build gl3; build gl4; build gl5; build gl6; build gl7;
+  base = lsm_addr;
+}
+:MSETD "["base"++]",W19s3^sd1^sd2^sd3^sd4^sd5^sd6^sd7 is op24=0xb8 & low3=0 & W19s3 & sd1 & sd2 & sd3 & sd4 & sd5 & sd6 & sd7 & base {
+  lsm_addr = base; *[ram]:4 lsm_addr = W19s3; lsm_addr = lsm_addr + 4;
+  build sd1; build sd2; build sd3; build sd4; build sd5; build sd6; build sd7;
+  base = lsm_addr;
+}
+:MSETL "["base"++]",W19s3^sl1^sl2^sl3^sl4^sl5^sl6^sl7 is op24=0xb9 & low3=0 & W19s3 & Y19s3 & sl1 & sl2 & sl3 & sl4 & sl5 & sl6 & sl7 & base {
+  lsm_addr = base; *[ram]:4 lsm_addr = W19s3; *[ram]:4 (lsm_addr + 4) = Y19s3; lsm_addr = lsm_addr + 8;
+  build sl1; build sl2; build sl3; build sl4; build sl5; build sl6; build sl7;
+  base = lsm_addr;
+}
+:MMOVD ra_19^qd1^qd2^qd3^qd4^qd5^qd6^qd7,"["base"++]" is op24=0xca & low5=0 & ra_19 & n19 & qd1 & qd2 & qd3 & qd4 & qd5 & qd6 & qd7 & base {
+  lsm_addr = base; rd_push(*[ram]:4 lsm_addr, n19:1); lsm_addr = lsm_addr + 4;
+  build qd1; build qd2; build qd3; build qd4; build qd5; build qd6; build qd7;
+  base = lsm_addr;
+}
+:MMOVL ra_19^ql1^ql2^ql3^ql4^ql5^ql6^ql7,"["base"++]" is op24=0xcb & low5=0 & ra_19 & n19 & ql1 & ql2 & ql3 & ql4 & ql5 & ql6 & ql7 & base {
+  lsm_addr = base; rd_push(*[ram]:8 lsm_addr, n19:1); lsm_addr = lsm_addr + 8;
+  build ql1; build ql2; build ql3; build ql4; build ql5; build ql6; build ql7;
+  base = lsm_addr;
+}
+:MMOVD W19s3^pd1^pd2^pd3^pd4^pd5^pd6^pd7,"RD" is op24=0xcc & n14=0 & s5=0 & low3=0 & W19s3 & pd1 & pd2 & pd3 & pd4 & pd5 & pd6 & pd7 {
+  W19s3 = rd_pop();
+  build pd1; build pd2; build pd3; build pd4; build pd5; build pd6; build pd7;
+}
+:MMOVL W19s3^pl1^pl2^pl3^pl4^pl5^pl6^pl7,"RD" is op24=0xcd & n14=0 & s5=0 & low3=0 & W19s3 & Y19s3 & pl1 & pl2 & pl3 & pl4 & pl5 & pl6 & pl7 {
+  local t:8 = rd_pop64(); W19s3 = t:4; Y19s3 = t(4);
+  build pl1; build pl2; build pl3; build pl4; build pl5; build pl6; build pl7;
+}
+:MDRD "#"n is op24=0xcc & n19=0 & n14=0 & s5=0 & s3=0 & low3=2 & rm1 & rm2 & rm3 & rm4 & rm5 & rm6 & rm7
+  [ n = 1 + rm1 + rm2 + rm3 + rm4 + rm5 + rm6 + rm7; ] { rd_drain(n:1); }
+
+# XFR stores the oldest pipeline value, queues the next load, and repeats
+# while TXRPT is not zero.
+:XFRD xdst,xsrc is (op24=0xd0 | op24=0xd1 | op24=0xd4 | op24=0xd5 | op24=0xd8 | op24=0xd9 | op24=0xdc | op24=0xdd) & xdst & xsrc {
+  build xdst; *[ram]:4 xdst = rd_pop(); build xsrc; rd_push(*[ram]:4 xsrc, 16:1);
+  if (TXRPT == 0) goto inst_next;
+  TXRPT = TXRPT - 1; goto inst_start;
+}
+:XFRL xdst,xsrc is (op24=0xd2 | op24=0xd3 | op24=0xd6 | op24=0xd7 | op24=0xda | op24=0xdb | op24=0xde | op24=0xdf) & xdst & xsrc {
+  build xdst; *[ram]:8 xdst = rd_pop64(); build xsrc; rd_push(*[ram]:8 xsrc, 16:1);
+  if (TXRPT == 0) goto inst_next;
+  TXRPT = TXRPT - 1; goto inst_start;
+}
+
+# ---- Moves between units ----
+
+:MOV^cond W14u5,S19u10 is op24=0xa3 & b9=0 & b0=0 & cond & W14u5 & S19u10 {
+  build S19u10; build cond; W14u5 = S19u10;
+}
+:MOV^cond "PC",S19u10 is op24=0xa3 & b9=0 & b0=0 & cond & u5=5 & n14=0 & S19u10 {
+  build S19u10; build cond; goto [S19u10];
+}
+:MOV^cond "PC",D1RtP is op24=0xa3 & b9=0 & b0=0 & cond & u5=5 & n14=0 & u10=2 & n19=4 & D1RtP {
+  build cond; return [D1RtP];
+}
+:MOV^cond ra_14,S19u10 is op24=0xa3 & b9=0 & b0=0 & cond & u5=6 & ra_14 & n14 & S19u10 {
+  build S19u10; build cond; rd_issue(S19u10, n14:1);
+}
+:TTMOV^cond W14u5,S19u10 is op24=0xa3 & b9=1 & b0=1 & cond & W14u5 & S19u10 {
+  build S19u10; build cond; trace_write(S19u10); W14u5 = S19u10;
+}
+:KICK^cond W14u5,tr_19 is op24=0xa3 & z9_13=0 & b0=1 & cond & W14u5 & tr_19 {
+  build cond; W14u5 = kick(tr_19);
+}
+:DEFR^cond W14u5,tr_19 is op24=0xa3 & z9_13=16 & b0=1 & cond & W14u5 & tr_19 {
+  build cond; W14u5 = tr_19;
+}
+:SWAP^cond W14u5,W19u10 is op24=0xa3 & b9=1 & b0=0 & cond & W14u5 & W19u10 {
+  build cond; local t = W14u5; W14u5 = W19u10; W19u10 = t;
+}
+# The register receives the address of the next instruction: a call.
+:SWAP^cond "PC",W19u10 is op24=0xa3 & b9=1 & b0=0 & cond & u5=5 & n14=0 & W19u10 {
+  build cond; local t = W19u10; W19u10 = inst_next; call [t];
+}
+:SWAP^cond W14u5,"PC" is op24=0xa3 & b9=1 & b0=0 & cond & W14u5 & u10=5 & n19=0 {
+  build cond; local t = W14u5; W14u5 = inst_next; call [t];
+}
+
+:MOV ct_19,I16 is op24=0xa9 & b2=0 & b0=0 & ct_19 & I16 { ct_19 = I16; }
+:MOVT ct_19,I16t is op24=0xa9 & b2=0 & b0=1 & ct_19 & I16t { ct_19 = I16t; }
+:MOV tt_19,I16 is op24=0xa9 & b2=1 & b0=0 & tt_19 & I16 { tt_19 = I16; }
+:MOVT tt_19,I16t is op24=0xa9 & b2=1 & b0=1 & tt_19 & I16t { tt_19 = I16t; }
+
+:MOVL^cond TTREC,W19s7,Y14s7 is op24=0xa2 & z9_13=16 & s5=0 & b0=1 & cond & TTREC & W19s7 & Y14s7 {
+  build cond; trace_write(W19s7, Y14s7);
+}
+
+# The value leaves the pipeline even when the condition fails.
+:MOVB^cond W14u5,RDpop is op24=0xa1 & n19=16 & u10=0 & b9=0 & b0=0 & cond & W14u5 & RDpop {
+  build RDpop; build cond; W14u5 = RDpop & 0xff;
+}
+:MOVW^cond W14u5,RDpop is op24=0xa1 & n19=16 & u10=0 & b9=0 & b0=1 & cond & W14u5 & RDpop {
+  build RDpop; build cond; W14u5 = RDpop & 0xffff;
+}
+:MOVD^cond W14u5,RDpop is op24=0xa1 & n19=16 & u10=0 & b9=1 & b0=0 & cond & W14u5 & RDpop {
+  build RDpop; build cond; W14u5 = RDpop;
+}
+:MOVD^cond "PC",RDpop is op24=0xa1 & n19=16 & u10=0 & b9=1 & b0=0 & cond & u5=5 & n14=0 & RDpop {
+  build RDpop; build cond; goto [RDpop];
+}
+:MOVL^cond W14s5,Y9s5,RDpop64 is op24=0xa2 & n19=16 & s7=0 & b0=0 & cond & W14s5 & Y9s5 & RDpop64 {
+  build RDpop64; build cond; W14s5 = RDpop64:4; Y9s5 = RDpop64(4);
+}
+
+# ---- Control flow ----
+
+:B rel is op24=0xa0 & b0=0 & cc=0 & rel { goto rel; }
+:B^test rel is op24=0xa0 & b0=0 & test & rel { if (test) goto rel; }
+:BNV rel is op24=0xa0 & b0=0 & cc=15 & rel { }
+:NOP is word=0xa0fffffe { }
+# Branch repeat: taken TXRPT times.
+:BR rel is op24=0xa0 & b0=1 & cc=0 & rel {
+  if (TXRPT == 0) goto inst_next;
+  TXRPT = TXRPT - 1; goto rel;
+}
+:B^test^"R" rel is op24=0xa0 & b0=1 & test & rel {
+  if (TXRPT == 0) goto inst_next;
+  TXRPT = TXRPT - 1; if (test) goto rel;
+}
+:BNVR rel is op24=0xa0 & b0=1 & cc=15 & rel {
+  if (TXRPT == 0) goto inst_next;
+  TXRPT = TXRPT - 1;
+}
+
+:CALLR W0s3,rel is op24=0xab & W0s3 & rel { W0s3 = inst_next; call rel; }
+
+:JUMP W19s0,I16u is op24=0xac & b2=0 & W19s0 & I16u { local t = W19s0 + I16u; goto [t]; }
+:JUMP D1RtP,"#0" is op24=0xac & b2=0 & s0=2 & n19=4 & imm16=0 & D1RtP { return [D1RtP]; }
+:CALL W19s0,I16u is op24=0xac & b2=1 & W19s0 & I16u {
+  local t = W19s0 + I16u; W19s0 = inst_next; call [t];
+}
+:JUMP W19s0,far is op24=0xac & b2=0 & hi_valid=1 & hi_unit=s0 & hi_reg=n19 & W19s0 & far { goto far; }
+:CALL W19s0,far is op24=0xac & b2=1 & hi_valid=1 & hi_unit=s0 & hi_reg=n19 & W19s0 & far {
+  W19s0 = inst_next; call far;
+}
+
+:RTI is word=0xa3ffffff { return [PCX]; }
+:RTH is word=0xa37fffff { return_from_halt(); }
+:SWITCH "#"low24 is op24=0xaf & low24 { switch_trap(low24:4); }
+
+# ---- System ----
+
+:LOCK0 is word=0xa8000000 { lock(0:1); }
+:LOCK1 is word=0xa8000001 { lock(1:1); }
+:LOCK2 is word=0xa8000003 { lock(2:1); }
+
+:DCACHE memline,W19s3 is op24=0xad & b7=0 & low3=0 & memline & W19s3 { dcache(memline, W19s3); }
+:CACHEWD memline,W19s3 is op24=0xad & b7=0 & low3=1 & memline & W19s3 { dcache(memline, W19s3); }
+:CACHEWL memline,W19s3,Y19s3 is op24=0xad & b7=0 & low3=3 & memline & W19s3 & Y19s3 { dcache(memline, W19s3, Y19s3); }
+cacher: "["base"+#"v"]" is b1=0 & base & simm6 [ v = simm6 * 4; ] { local a:4 = base + v; export a; }
+cacher: "["base"+#"v"]" is b1=1 & base & simm6 [ v = simm6 * 8; ] { local a:4 = base + v; export a; }
+:CACHERD W19s3,cacher is op24=0xad & b7=1 & low3=1 & W19s3 & cacher { W19s3 = cache_read(cacher); }
+:CACHERL W19s3,Y19s3,cacher is op24=0xad & b7=1 & low3=3 & W19s3 & Y19s3 & cacher {
+  local t:8 = cache_read(cacher); W19s3 = t:4; Y19s3 = t(4);
+}
+:ICACHEEXIT is word=0xae000000 { icache_prefetch(); }
+:ICACHEEXITR is word=0xae000001 { icache_prefetch(); }
+:ICACHE "#"icoff,"#"iccount is op24=0xae & z6_8=0 & b0=0 & icoff & iccount { icache_prefetch(); }
+:ICACHER "#"icoff,"#"iccount is op24=0xae & z6_8=0 & b0=1 & icoff & iccount { icache_prefetch(); }
+
+} # phase=1
