@@ -1,0 +1,184 @@
+# Registers, fields and context. Names follow binutils (opcode/metag.h).
+
+# D0.n and D1.n are interleaved, so that D0.n:D1.n is one 64-bit register with
+# D0.n in the low half. The A units are interleaved the same way.
+define register offset=0x000 size=4 [
+  D0Re0 D1Re0 D0Ar6 D1Ar5 D0Ar4 D1Ar3 D0Ar2 D1Ar1 D0FrT D1RtP D0.5  D1.5  D0.6  D1.6  D0.7  D1.7
+  D0.8  D1.8  D0.9  D1.9  D0.10 D1.10 D0.11 D1.11 D0.12 D1.12 D0.13 D1.13 D0.14 D1.14 D0.15 D1.15
+  D0.16 D1.16 D0.17 D1.17 D0.18 D1.18 D0.19 D1.19 D0.20 D1.20 D0.21 D1.21 D0.22 D1.22 D0.23 D1.23
+  D0.24 D1.24 D0.25 D1.25 D0.26 D1.26 D0.27 D1.27 D0.28 D1.28 D0.29 D1.29 D0.30 D1.30 D0.31 D1.31
+];
+define register offset=0x000 size=8 [
+  Re0 Ar56 Ar34 Ar12 RtPFrT D.5 D.6 D.7 D.8 D.9 D.10 D.11 D.12 D.13 D.14 D.15
+];
+define register offset=0x100 size=4 [
+  A0StP A1GbP A0FrP A1LbP A0.2  A1.2  A0.3  A1.3  A0.4  A1.4  A0.5  A1.5  A0.6  A1.6  A0.7  A1.7
+  A0.8  A1.8  A0.9  A1.9  A0.10 A1.10 A0.11 A1.11 A0.12 A1.12 A0.13 A1.13 A0.14 A1.14 A0.15 A1.15
+];
+define register offset=0x200 size=4 [
+  TXENABLE  TXMODE    TXSTATUS  TXRPT     TXTIMER   TXL1START TXL1END   TXL1COUNT
+  TXL2START TXL2END   TXL2COUNT TXBPOBITS TXMRSIZE  TXTIMERI  TXDRCTRL  TXDRSIZE
+  TXCATCH0  TXCATCH1  TXCATCH2  TXCATCH3  TXDEFR    TXCPRS    TXCLKCTRL TXSTATE
+  TXAMAREG0 TXAMAREG1 TXAMAREG2 TXAMAREG3 TXDIVTIME TXPRIVEXT TXTACTCYC TXIDLECYC
+];
+define register offset=0x280 size=4 [ TXSTAT TXMASK TXSTATI TXMASKI TXPOLL TXGPIOI TXPOLLI TXGPIOO ];
+define register offset=0x2a0 size=4 [ TTEXEC TTCTRL TTMARK TTREC GTEXEC ];
+define register offset=0x2c0 size=4 [
+  FX.0 FX.1 FX.2 FX.3 FX.4 FX.5 FX.6 FX.7 FX.8 FX.9 FX.10 FX.11 FX.12 FX.13 FX.14 FX.15
+];
+define register offset=0x300 size=4 [ PC PCX ];
+define register offset=0x310 size=1 [ ZF NF CF VF ];
+define register offset=0x320 size=4 [ lsm_addr ];
+
+define register offset=0x400 size=8 [ contextreg ];
+define context contextreg
+  phase = (0,0) noflow          # 0: choose the length, 1: decode the word
+  wide = (1,1) noflow           # instruction takes two halfwords of MiniM
+  hi_valid = (2,2) noflow       # the previous instruction was MOVT reg,#hi
+  hi_unit = (3,4) noflow
+  hi_reg = (5,9) noflow
+  hi = (32,47) noflow
+;
+
+define pcodeop rd_push;         # queue a loaded value in the read pipeline
+define pcodeop rd_issue;        # start a load from an address, queue the value
+define pcodeop rd_pop;          # oldest value of the read pipeline
+define pcodeop rd_pop64;
+define pcodeop rd_drain;        # discard queued values
+define pcodeop dcache;          # cache line operation: address, operation word
+define pcodeop cache_read;
+define pcodeop icache_prefetch;
+define pcodeop lock;            # LOCK0 releases, LOCK1/LOCK2 acquire
+define pcodeop switch_trap;
+define pcodeop return_from_halt;
+define pcodeop kick;
+define pcodeop link_set;        # marks the address of a linked load
+define pcodeop link_ok;         # true if the linked store may proceed
+define pcodeop trace_write;
+define pcodeop quickrot;
+define pcodeop unknown_minim;
+define pcodeop dsp;
+define pcodeop fpu;
+
+define token padding (32) pad32 = (0,31);
+
+define token instr (32)
+  word = (0,31)
+  major = (28,31)
+  op24 = (24,31)
+  op25 = (25,31)
+  op26 = (26,31)
+  b27 = (27,27)
+  b26 = (26,26)
+  b25 = (25,25)
+  b24 = (24,24)
+  b23 = (23,23)
+  n19 = (19,23)
+  n14 = (14,18)
+  n9 = (9,13)
+  sel12 = (12,13)
+  b18 = (18,18)
+  b13 = (13,13)
+  b9 = (9,9)
+  b8 = (8,8)
+  b7 = (7,7)
+  b6 = (6,6)
+  b5 = (5,5)
+  b2 = (2,2)
+  b1 = (1,1)
+  b0 = (0,0)
+  low2 = (0,1)
+  low3 = (0,2)
+  low5 = (0,4)
+  low24 = (0,23)
+  z1_8 = (1,8)
+  z2_8 = (2,8)
+  z6_8 = (6,8)
+  z5_8 = (5,8)
+  z0_8 = (0,8)
+  z0_4 = (0,4)
+  z1_4 = (1,4)
+  z0_13 = (0,13)
+  z1_13 = (1,13)
+  z9_13 = (9,13)
+  z7_8 = (7,8)
+  z19_23 = (19,23)
+  cc = (1,4)
+  u1 = (1,4)
+  u5 = (5,8)
+  u10 = (10,13)
+  s0 = (0,1)
+  s2 = (2,3)
+  s3 = (3,4)
+  s5 = (5,6)
+  s7 = (7,8)
+  size1 = (1,2)
+  shiftop = (6,7)
+  imm5 = (9,13)
+  imm8 = (6,13)
+  imm16 = (3,18)
+  simm16 = (3,18) signed
+  simm6 = (8,13) signed
+  uimm6 = (8,13)
+  simm12 = (7,18) signed
+  rel19 = (5,23) signed
+  icoff = (9,23) signed
+  iccount = (1,5)
+  rm1 = (7,7) rm2 = (8,8) rm3 = (9,9) rm4 = (10,10) rm5 = (11,11) rm6 = (12,12) rm7 = (13,13)
+  rmask = (7,13)
+  d0_19 = (19,23) d1_19 = (19,23) a0_19 = (19,23) a1_19 = (19,23)
+  d0_14 = (14,18) d1_14 = (14,18) a0_14 = (14,18) a1_14 = (14,18)
+  d0_9 = (9,13)   d1_9 = (9,13)   a0_9 = (9,13)   a1_9 = (9,13)
+  d0_4 = (4,8)    d1_4 = (4,8)    a0_4 = (4,8)    a1_4 = (4,8)
+  d0_o = (9,11)   d1_o = (9,11)   a0_o = (9,11)   a1_o = (9,11)
+  d0_0 = (0,2)    d1_0 = (0,2)    a0_0 = (0,2)    a1_0 = (0,2)
+  d0_x = (0,0)    d1_x = (0,0)    a0_x = (0,0)    a1_x = (0,0)
+  a0_c = (19,22)  a1_c = (19,22)
+  ct_19 = (19,23) ct_14 = (14,18)
+  tr_19 = (19,23) tr_14 = (14,18)
+  tt_19 = (19,23) tt_14 = (14,18)
+  fx_19 = (19,23) fx_14 = (14,18)
+  ra_19 = (19,23) ra_14 = (14,18)
+;
+
+attach variables [ d0_19 d0_14 d0_9 d0_4 ] [
+  D0Re0 D0Ar6 D0Ar4 D0Ar2 D0FrT D0.5  D0.6  D0.7  D0.8  D0.9  D0.10 D0.11 D0.12 D0.13 D0.14 D0.15
+  D0.16 D0.17 D0.18 D0.19 D0.20 D0.21 D0.22 D0.23 D0.24 D0.25 D0.26 D0.27 D0.28 D0.29 D0.30 D0.31 ];
+attach variables [ d1_19 d1_14 d1_9 d1_4 ] [
+  D1Re0 D1Ar5 D1Ar3 D1Ar1 D1RtP D1.5  D1.6  D1.7  D1.8  D1.9  D1.10 D1.11 D1.12 D1.13 D1.14 D1.15
+  D1.16 D1.17 D1.18 D1.19 D1.20 D1.21 D1.22 D1.23 D1.24 D1.25 D1.26 D1.27 D1.28 D1.29 D1.30 D1.31 ];
+attach variables [ a0_19 a0_14 a0_9 a0_4 ] [
+  A0StP A0FrP A0.2 A0.3 A0.4 A0.5 A0.6 A0.7 A0.8 A0.9 A0.10 A0.11 A0.12 A0.13 A0.14 A0.15
+  _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ];
+attach variables [ a1_19 a1_14 a1_9 a1_4 ] [
+  A1GbP A1LbP A1.2 A1.3 A1.4 A1.5 A1.6 A1.7 A1.8 A1.9 A1.10 A1.11 A1.12 A1.13 A1.14 A1.15
+  _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ];
+attach variables [ a0_c ] [
+  A0StP A0FrP A0.2 A0.3 A0.4 A0.5 A0.6 A0.7 A0.8 A0.9 A0.10 A0.11 A0.12 A0.13 A0.14 A0.15 ];
+attach variables [ a1_c ] [
+  A1GbP A1LbP A1.2 A1.3 A1.4 A1.5 A1.6 A1.7 A1.8 A1.9 A1.10 A1.11 A1.12 A1.13 A1.14 A1.15 ];
+attach variables [ d0_o d0_0 ] [ D0Re0 D0Ar6 D0Ar4 D0Ar2 D0FrT D0.5 D0.6 D0.7 ];
+attach variables [ d1_o d1_0 ] [ D1Re0 D1Ar5 D1Ar3 D1Ar1 D1RtP D1.5 D1.6 D1.7 ];
+attach variables [ a0_o a0_0 ] [ A0StP A0FrP A0.2 A0.3 A0.4 A0.5 A0.6 A0.7 ];
+attach variables [ a1_o a1_0 ] [ A1GbP A1LbP A1.2 A1.3 A1.4 A1.5 A1.6 A1.7 ];
+attach variables [ d0_x ] [ D0Re0 D0Ar6 ];
+attach variables [ d1_x ] [ D1Re0 D1Ar5 ];
+attach variables [ a0_x ] [ A0StP A0FrP ];
+attach variables [ a1_x ] [ A1GbP A1LbP ];
+attach variables [ ct_19 ct_14 ] [
+  TXENABLE  TXMODE    TXSTATUS  TXRPT     TXTIMER   TXL1START TXL1END   TXL1COUNT
+  TXL2START TXL2END   TXL2COUNT TXBPOBITS TXMRSIZE  TXTIMERI  TXDRCTRL  TXDRSIZE
+  TXCATCH0  TXCATCH1  TXCATCH2  TXCATCH3  TXDEFR    TXCPRS    TXCLKCTRL TXSTATE
+  TXAMAREG0 TXAMAREG1 TXAMAREG2 TXAMAREG3 TXDIVTIME TXPRIVEXT TXTACTCYC TXIDLECYC ];
+attach variables [ tr_19 tr_14 ] [
+  TXSTAT TXMASK TXSTATI TXMASKI TXPOLL TXGPIOI TXPOLLI TXGPIOO
+  _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ];
+attach variables [ tt_19 tt_14 ] [
+  TTEXEC TTCTRL TTMARK TTREC GTEXEC
+  _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ];
+attach variables [ fx_19 fx_14 ] [
+  FX.0 FX.1 FX.2 FX.3 FX.4 FX.5 FX.6 FX.7 FX.8 FX.9 FX.10 FX.11 FX.12 FX.13 FX.14 FX.15
+  _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ];
+attach names [ ra_19 ra_14 ] [
+  RD _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  RA RAPF _ _ _ _ RAM8X32 RAM8X RABZ RAWZ RADZ _ RABX RAWX RADX RAMX ];

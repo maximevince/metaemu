@@ -1,3 +1,4 @@
+use metaemu_core::gdb::{Description, GdbServer, Start};
 use clap::{Parser, Subcommand};
 use metaemu_core::{AudioFormat, create_cpu_from_ram_image, MetaCpu, StopReason};
 use metaemu_core::peripherals::{UsbDevice, UsbHost};
@@ -199,6 +200,55 @@ struct Cli {
     command: Commands,
 }
 
+/// Debugging over the GDB remote serial protocol (docs/GDB.md).
+#[derive(clap::Args)]
+struct GdbOptions {
+    /// Wait for a debugger on ADDR:PORT (a bare PORT listens on 127.0.0.1)
+    #[arg(long = "gdb", value_name = "ADDR:PORT")]
+    listen: Option<String>,
+
+    /// Before a client attaches: 'halt' at the first instruction, 'run' until
+    /// one connects, or run to the given instruction count and halt there
+    #[arg(long = "gdb-start", value_name = "halt|run|INSN", default_value = "halt", requires = "listen")]
+    start: Start,
+
+    /// Register description: 'meta' (META registers only) or 'i386' (adds an
+    /// i386 view for a GDB without META support). Default: by client
+    #[arg(long = "gdb-arch", value_name = "meta|i386", requires = "listen", value_parser = parse_description)]
+    arch: Option<Description>,
+}
+
+fn parse_description(s: &str) -> Result<Description, String> {
+    match s {
+        "meta" => Ok(Description::Meta),
+        "i386" => Ok(Description::I386),
+        _ => Err("expected 'meta' or 'i386'".into()),
+    }
+}
+
+impl GdbOptions {
+    fn open(&self, cpu: &mut MetaCpu) -> anyhow::Result<Option<GdbServer>> {
+        let Some(address) = &self.listen else { return Ok(None) };
+        let mut server = GdbServer::bind(address, self.start, self.arch)
+            .map_err(|e| anyhow::anyhow!("--gdb {address}: {e}"))?;
+        let at = server.local_addr()?;
+        println!("[GDB] listening on {at}");
+        if !at.ip().is_loopback() {
+            eprintln!("[GDB] warning: anyone who can reach {at} controls the emulator and can write files with 'monitor screenshot'");
+        }
+        server.attach(cpu);
+        Ok(Some(server))
+    }
+}
+
+/// One step of a run loop, under the debugger if there is one.
+fn machine_step(cpu: &mut MetaCpu, gdb: &mut Option<GdbServer>) -> anyhow::Result<StopReason> {
+    match gdb {
+        None => cpu.step(),
+        Some(server) => Ok(server.step(cpu)),
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run a core from a RAM image (map.json + VA.bin files). The machine
@@ -231,6 +281,9 @@ enum Commands {
         /// Dump register state on stop
         #[arg(long)]
         dump_regs: bool,
+
+        #[command(flatten)]
+        gdb: GdbOptions,
     },
 
     /// Run from a raw AT45DB flash dump (LLE boot chain); the product comes
@@ -257,6 +310,9 @@ enum Commands {
         /// the samples on the audio bus; metaemu-ui plays them live via SDL.
         #[arg(long = "audio-wav", value_name = "FILE")]
         audio_wav: Option<PathBuf>,
+
+        #[command(flatten)]
+        gdb: GdbOptions,
     },
 
     /// Same, but starting from the real ROM boot code
@@ -335,6 +391,9 @@ enum Commands {
         /// METAEMU_AUDIO_WAV)
         #[arg(long = "audio-wav", value_name = "FILE")]
         audio_wav: Option<PathBuf>,
+
+        #[command(flatten)]
+        gdb: GdbOptions,
     },
 
     /// DFU over the emulated USB bus (full LLE): boots image A (USB DFU
@@ -398,6 +457,9 @@ enum Commands {
         /// Route the emulated PCM output to a host WAV file
         #[arg(long = "audio-wav", value_name = "FILE")]
         audio_wav: Option<PathBuf>,
+
+        #[command(flatten)]
+        gdb: GdbOptions,
     },
 
     /// Disassemble FS2340 code from the extracted application image
@@ -409,6 +471,17 @@ enum Commands {
         /// Execution address range START:END in hex (repeatable)
         #[arg(long, value_name = "START:END", required = true)]
         range: Vec<String>,
+    },
+
+    /// Write the FS2340 application image for the Ghidra META module
+    ExportGhidra {
+        /// Directory produced by extract_fs2340_modules.py
+        #[arg(long, value_name = "DIR")]
+        extracted: PathBuf,
+
+        /// Output directory for fs2340.bin and fs2340.map
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
     },
 
     /// Boot the FS2340 application image from extracted decoded modules (HLE)
@@ -461,6 +534,9 @@ enum Commands {
         /// Dump register state on stop
         #[arg(long)]
         dump_regs: bool,
+
+        #[command(flatten)]
+        gdb: GdbOptions,
     },
 }
 
@@ -469,8 +545,8 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs } => {
-            run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs)
+        Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs, gdb } => {
+            run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs, &gdb)
         }
         Commands::DisasmFs2340 { extracted, range } => {
             use std::io::Write;
@@ -488,7 +564,8 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, audio_wav, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+        Commands::ExportGhidra { extracted, out } => metaemu_core::ghidra_export::export(&extracted, &out),
+        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, audio_wav, chain, thread, max_instr, step, breakpoint, dump_regs, gdb } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
             )?;
@@ -497,7 +574,7 @@ fn main() -> anyhow::Result<()> {
             // firmware redraws in several transfers.
             let (mut seen, mut saved) = (None, None);
             let mut sink = audio_open(&cpu, audio_sink_path(audio_wav.as_ref()));
-            let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs, |cpu| {
+            let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs, &gdb, |cpu| {
                 audio_drain(cpu, &mut sink)?;
                 let Some(dir) = &panel_dir else { return Ok(()) };
                 let now = metaemu_core::fs2340::panel_ppm(cpu);
@@ -519,17 +596,17 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav } => {
-            run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav)
+        Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav, gdb } => {
+            run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav, &gdb)
         }
-        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav } => {
+        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav, gdb } => {
             if no_usb { std::env::set_var("METAEMU_NO_USB", "1"); std::env::remove_var("METAEMU_USB_DIR"); }
             let wifi = wifi && !no_wifi;
             let net = if (net || !net_fwd.is_empty()) && !no_eth || wifi {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
                 Some(metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })
             } else { None };
-            run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, save_flash, net, wifi, usb_dir, hw, autodetect_hw, dump_hw, audio_wav)
+            run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, save_flash, net, wifi, usb_dir, hw, autodetect_hw, dump_hw, audio_wav, &gdb)
         }
         Commands::Dfu { flash, download, upload, max_len, status, save_flash, verbose, force } => {
             run_dfu(&flash, download, upload, max_len, status, save_flash, verbose, force)
@@ -537,10 +614,10 @@ fn main() -> anyhow::Result<()> {
         Commands::TestDecode { disasm } => {
             test_decode(&disasm)
         }
-        Commands::Isu { isu, max_instr, step, breakpoint, dump_regs, audio_wav } => {
+        Commands::Isu { isu, max_instr, step, breakpoint, dump_regs, audio_wav, gdb } => {
             let config = metaemu_core::MetaemuConfig::load(None)?;
             let flash = metaemu_core::isu_to_flash(&isu, &config)?;
-            run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, None, None, false, None, None, false, false, audio_wav)
+            run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, None, None, false, None, None, false, false, audio_wav, &gdb)
         }
     }
 }
@@ -553,6 +630,7 @@ fn run_ram(
     step: bool,
     breakpoints: Vec<u32>,
     dump_regs: bool,
+    gdb: &GdbOptions,
 ) -> anyhow::Result<()> {
     println!("=== metaemu: Loading RAM image from {} ===", map_path.display());
 
@@ -560,7 +638,7 @@ fn run_ram(
     println!("[BOOT] machine: {} ({})", cfg.id, path.display());
     let map_str = map_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
     let cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
-    run_machine(cpu, max_instr, step, breakpoints, dump_regs, |_| Ok(())).map(|_| ())
+    run_machine(cpu, max_instr, step, breakpoints, dump_regs, gdb, |_| Ok(())).map(|_| ())
 }
 
 /// `on_progress` runs about once per million instructions.
@@ -570,6 +648,7 @@ fn run_machine(
     step: bool,
     breakpoints: Vec<u32>,
     dump_regs: bool,
+    gdb: &GdbOptions,
     mut on_progress: impl FnMut(&MetaCpu) -> anyhow::Result<()>,
 ) -> anyhow::Result<MetaCpu> {
     for bp in breakpoints {
@@ -584,6 +663,7 @@ fn run_machine(
     println!("Initial state:");
     print_regs(&cpu);
 
+    let mut gdb = gdb.open(&mut cpu)?;
     let mut executed = 0u64;
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
@@ -593,7 +673,7 @@ fn run_machine(
             break;
         }
 
-        let reason = cpu.step()?;
+        let reason = machine_step(&mut cpu, &mut gdb)?;
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
@@ -635,6 +715,7 @@ fn run_machine(
         }
     }
 
+    if let Some(server) = gdb.as_mut() { server.finish(); }
     status_end();
     println!("\n\nFinal state (after {} instructions):", executed);
     print_regs(&cpu);
@@ -658,6 +739,7 @@ fn run_flash(
     breakpoints: Vec<u32>,
     dump_regs: bool,
     audio_wav: Option<PathBuf>,
+    gdb: &GdbOptions,
 ) -> anyhow::Result<()> {
     println!("=== metaemu: Flash Boot Mode from {} ===", flash_path.display());
 
@@ -731,6 +813,7 @@ fn run_flash(
         }
     }
 
+    let mut gdb = gdb.open(&mut cpu)?;
     let mut executed = 0u64;
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
@@ -756,7 +839,7 @@ fn run_flash(
             break;
         }
 
-        let reason = cpu.step()?;
+        let reason = machine_step(&mut cpu, &mut gdb)?;
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
@@ -800,6 +883,7 @@ fn run_flash(
     }
     audio_finish(&cpu, &mut audio_sink)?;
 
+    if let Some(server) = gdb.as_mut() { server.finish(); }
     status_end();
     println!("\n\nFinal state (after {} instructions):", executed);
     print_regs(&cpu);
@@ -902,6 +986,7 @@ fn run_flash_rom(
     autodetect_hw: bool,
     dump_hw: bool,
     audio_wav: Option<PathBuf>,
+    gdb: &GdbOptions,
 ) -> anyhow::Result<()> {
     println!("=== metaemu: Flash Boot Mode (ROM path) ===");
     println!("Using REAL ROM boot code at 0x80005000");
@@ -962,6 +1047,7 @@ fn run_flash_rom(
         .map(|v| { let mut a: Vec<u64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); a.sort(); a.into() })
         .unwrap_or_default();
 
+    let mut gdb = gdb.open(&mut cpu)?;
     let mut executed = 0u64;
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
@@ -1024,7 +1110,7 @@ Reached max instructions ({})", max_instr);
             if acts.iter().any(|x| x == "sel") { panel_ladder(1, None); }
         }
 
-        let reason = cpu.step()?;
+        let reason = machine_step(&mut cpu, &mut gdb)?;
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
@@ -1074,6 +1160,7 @@ Invalid instruction {:08X} at {:08X}", instr, cpu.active_regs_ref().pc);
     }
     audio_finish(&cpu, &mut audio_sink)?;
 
+    if let Some(server) = gdb.as_mut() { server.finish(); }
     status_end();
     println!("
 

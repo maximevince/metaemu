@@ -229,6 +229,36 @@ pub fn decode(first: u16, second: Option<u16>) -> Option<(u32, usize)> {
     Some((ret, words))
 }
 
+/// Decode one MiniM instruction including the HTP forms that the QEMU table
+/// lacks or matches too broadly.
+pub fn decode_htp(first: u16, second: Option<u16>) -> Option<(u32, usize)> {
+    second.and_then(|second| {
+        let prefix = u32::from(first);
+        let core = u32::from(second);
+        // Extended ANDcc/ORcc/XORcc with operand replacement (HTP TRM
+        // 3.3.13/39/59). Match before the old table's broader logic row.
+        if prefix & 0xe000 == 0xe000 && core & 0x0c01 == 0x0401
+            && matches!(core >> 12, 2..=4)
+        {
+            let flags = (prefix & 0x1000) << 15;
+            let unit = (core & 0x0200) << 15;
+            let dest = ((prefix >> 8) & 15) << 19;
+            let source1 = ((prefix >> 5) & 7) << 14;
+            let source2 = (prefix & 31) << 9;
+            return Some(((core & 0xf000) << 16 | 0x0400_0000 | flags | unit
+                | dest | source1 | source2 | (core & 0x01ff), 2));
+        }
+        if first & 0xff00 == 0xb300 && core & 0xc201 == 0x4201 {
+            // Long MOVTT uses the unit-to-unit register fields. Model the
+            // register transfer without emitting a hardware trace record.
+            let source = u32::from((first >> 4) & 15);
+            let dest = u32::from(first & 15);
+            return Some((0xa300_0000 | (source << 19) | (dest << 14) | (core & 0x3dfe), 2));
+        }
+        None
+    }).or_else(|| decode(first, second))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

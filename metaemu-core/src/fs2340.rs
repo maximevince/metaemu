@@ -12,7 +12,7 @@ use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::fs2340_audio::{Fs2340AudioDma, Fs2340AudioPort, Fs2340AudioRegs};
 use crate::peripherals::{
-    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,21 +21,21 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Deserialize)]
-struct Manifest {
-    chains: Vec<ChainInfo>,
+pub(crate) struct Manifest {
+    pub(crate) chains: Vec<ChainInfo>,
     payload_offset: Option<usize>,
     flash_payload_base: Option<usize>,
     size: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ChainInfo {
-    name: String,
-    file: String,
+pub(crate) struct ChainInfo {
+    pub(crate) name: String,
+    pub(crate) file: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct SetupOp {
+pub(crate) struct SetupOp {
     op: String,
     #[serde(default)]
     address: Option<u32>,
@@ -44,8 +44,8 @@ struct SetupOp {
 }
 
 #[derive(Debug, Deserialize)]
-struct Cmd {
-    tag: u32,
+pub(crate) struct Cmd {
+    pub(crate) tag: u32,
     #[serde(default)]
     arg: Option<u32>,
     #[serde(default)]
@@ -55,36 +55,37 @@ struct Cmd {
     #[serde(default)]
     ops: Option<Vec<SetupOp>>,
     #[serde(default, rename = "u32")]
-    words: Option<Vec<u32>>,
+    pub(crate) words: Option<Vec<u32>>,
     #[serde(default)]
-    module: Option<String>,
+    pub(crate) module: Option<String>,
     #[serde(default)]
-    address: Option<u32>,
+    pub(crate) address: Option<u32>,
     #[serde(default)]
-    size: Option<u32>,
+    pub(crate) size: Option<u32>,
     #[serde(default)]
-    value: Option<u32>,
+    pub(crate) value: Option<u32>,
     #[serde(default)]
-    data_offset: Option<u64>,
+    pub(crate) data_offset: Option<u64>,
     #[serde(default)]
     data_length: Option<u64>,
 }
 
-/// Add the RAM windows needed by the FS2340 application image.
+/// RAM windows needed by the FS2340 application image.
+pub(crate) const RAM_WINDOWS: &[(u32, u32, &str)] = &[
+    (0x3180_0000, 0x0010_0000, "fs2340_ram_318"),
+    (0x3200_0000, 0x0100_0000, "fs2340_ram_320"),
+    // Include ldlkgbl's 0x64100-byte workspace at 0x33cf4910.
+    (0x3300_0000, 0x00d6_0000, "fs2340_ram_330"),
+    (0x3700_0000, 0x0008_0000, "fs2340_ram_370"),
+    (0x8088_0000, 0x0002_0000, "fs2340_ram_8088"),
+    (0x8200_0000, 0x0002_0000, "fs2340_ram_8200"),
+    // The T0 image reserves driver state at 0x82105090 and initializes
+    // it in CRT0. Map the observed bank separately from the loader RAM.
+    (0x8210_0000, 0x0001_0000, "fs2340_ram_8210"),
+];
+
 fn add_fs2340_ram(memory: &mut Memory) {
-    const WINDOWS: &[(u32, u32, &str)] = &[
-        (0x3180_0000, 0x0010_0000, "fs2340_ram_318"),
-        (0x3200_0000, 0x0100_0000, "fs2340_ram_320"),
-        // Include ldlkgbl's 0x64100-byte workspace at 0x33cf4910.
-        (0x3300_0000, 0x00d6_0000, "fs2340_ram_330"),
-        (0x3700_0000, 0x0008_0000, "fs2340_ram_370"),
-        (0x8088_0000, 0x0002_0000, "fs2340_ram_8088"),
-        (0x8200_0000, 0x0002_0000, "fs2340_ram_8200"),
-        // The T0 image reserves driver state at 0x82105090 and initializes
-        // it in CRT0. Map the observed bank separately from the loader RAM.
-        (0x8210_0000, 0x0001_0000, "fs2340_ram_8210"),
-    ];
-    for &(base, size, name) in WINDOWS {
+    for &(base, size, name) in RAM_WINDOWS {
         memory.add_region(MemRegion::ram(base, size, name.to_string()));
     }
 }
@@ -175,7 +176,7 @@ pub fn load_fs2340_with_flash(
     let mut wlan_host = DwMmc::new_fs2340(irq.clone(), gpio.clone());
     wlan_host.attach_sdio(Sd8782::new_sd8977());
     let adc = Arc::new(Mutex::new(Fs2340Adc::new(irq.clone())));
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 12] = [
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 13] = [
         Arc::new(Mutex::new(IrqShare(irq.clone()))),
         Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
         Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
@@ -185,6 +186,7 @@ pub fn load_fs2340_with_flash(
         Arc::new(Mutex::new(Fs2340AdcTrigger::new(adc))),
         Arc::new(Mutex::new(Fs2340KnobGpio::new())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
+        Arc::new(Mutex::new(Fs2340Usb::default())),
         Arc::new(Mutex::new(wlan_host)),
         gpio,
         Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),

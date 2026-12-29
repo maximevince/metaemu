@@ -1,0 +1,44 @@
+# Firmware reset / recovery / DFU entry on FS2340 V4.5.13 (customisation 0082).
+# Findings from the shared project, Dec 2026. Addresses are execution PCs.
+#
+# The primary boot loader enters the secondary USB-DFU loader when bit 0x10 of
+# the persistent status register 0x0201503c is set at reset (see the public
+# bootloader notes). These annotations trace how that register is reached.
+
+# --- the persistent status block at 0x02015000 (T0 _lib0) ---
+func	80915980	wdog_tickle_a	Writes 0xabcd1234 to the watchdog tickle word 0x02015008.
+func	809159d8	power_reset_spin	Masks interrupts, LOCK2, writes 1 to the reset register 0x02015000 and spins. End of every reset path.
+func	80915a18	boot_status_set_word	boot_status_set_word(i, v): *(0x02015020 + i*4) = v. Index 7 is 0x0201503c, the boot/recovery status register.
+proto	80915a18	-	void boot_status_set_word(int index, unsigned value)
+func	80915b08	boot_status_get_word	boot_status_get_word(i): returns *(0x02015020 + i*4). Index 7 = 0x0201503c.
+proto	80915b08	-	unsigned boot_status_get_word(int index)
+func	80915790	boot_status_write7	Low-level: writes its argument to status word 7 (0x0201503c) via boot_status_set_word(7, v).
+func	80915804	boot_status_read7	Reads status word 7 (0x0201503c), sign-extended to 16 bits.
+func	809158e4	boot_status_or7	boot_status_or7(mask): atomically ORs mask into status word 7 (0x0201503c). This is the register the DFU/recovery bit 0x10 lives in.
+proto	809158e4	-	void boot_status_or7(unsigned short mask)
+func	80915828	boot_status_shift7	Reads word 7, remaps nibbles ((v&0xf000)|((v&0xf00)<<4)) and writes it back.
+
+# --- T1 veneers into the T0 status block ---
+func	b20b7fc8	boot_status_read7_t1	T1 veneer to boot_status_read7 (0x0201503c).
+func	b20b7978	boot_status_or7_t1	T1 veneer to boot_status_or7: OR a mask into 0x0201503c.
+func	b20b7968	reset_now_t1	T1 veneer that reaches power_reset_spin (reboots the radio).
+
+# --- the in-application DFU/recovery entry helper (UNREFERENCED in this build) ---
+func	b2007cf4	enter_dfu_recovery	Sets recovery/DFU bit 0x10 in 0x0201503c (boot_status_or7_t1(0x10)) then resets via reset_now_t1. This is the software DFU entry. No caller or pointer to it exists anywhere in this image: it is present but dead code, so nothing the running application does invokes it. Proven in the emulator: entering here makes [0x0201503c]=0x10 and reaches the reset path.
+
+# --- the reachable restart path and its masks ---
+func	b21061f0	app_cmd_dispatch	Trampoline: calls the handler registered in [A1GbP+0x88ed9c] (set by b2091308 to app_cmd_handler). app_cmd_dispatch(subcmd, arg).
+func	b2106228	set_app_cmd_handler	Stores its argument as the app_cmd_dispatch handler pointer.
+func	b208f270	app_cmd_handler	Jump table for app_cmd_dispatch. Subcommand 0xd posts UI event 0x100d (=0xd+0x1000) carrying arg as the reboot mask, via post_ui_event.
+note	b208f270	Subcommand 0xd -> post_ui_event(mask, 0x100d). The mask becomes the bits OR'd into 0x0201503c at reboot.
+func	b20e0070	post_ui_event	post_ui_event(arg, code): queues a UI event (code, arg) to the T1 UI thread.
+proto	b20e0070	-	void post_ui_event(unsigned arg, unsigned code)
+func	b20dffd4	post_ui_event_timed	Like post_ui_event with an explicit timeout; enqueues (code, arg) for the UI thread.
+func	b2091a94	ui_event_handler	Main T1 UI event handler. Event 0x100d reposts itself as event 0x105 with the same mask (post_ui_event(mask, 0x105)). Event 0x105 runs the reboot sequence (ending at boot_status_or7_t1(mask) then reset_now_t1), so the mask is OR'd into 0x0201503c before reset.
+note	b209207c	Event 0x105: the reboot sequence. D1.6 = mask (event arg); b2092180 ORs it into 0x0201503c, b2092188 resets.
+
+# --- user-reachable restart masks (none is the DFU bit 0x10) ---
+func	b20f7930	nr_swreboot_set	netremote.sys.swreboot setter: app_cmd_dispatch(0xd, 0xf) -> plain reboot, mask 0x0f.
+func	b20f8858	nr_factoryreset_set	netremote.sys.factoryreset setter: app_cmd_dispatch(0xd, 0x40) -> reboot with mask 0x40.
+func	b20f89e4	nr_softapupdate_req	netremote.platform.softapupdate.updatemoderequest setter: on request 1 posts event (0xd, 0x20) -> reboot with mask 0x20 (Wi-Fi soft-AP update), NOT the DFU bit 0x10.
+func	b20cf3ac	update_confirm	Update-confirm handler: post_ui_event(0x20, 0x105) -> reboot with mask 0x20.
