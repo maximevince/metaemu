@@ -637,6 +637,29 @@ mod fs2340_cpu_tests {
     }
 
     #[test]
+    fn a_native_routine_owes_its_cycles_to_the_other_thread() {
+        let mut cpu = dsp_cpu(true);
+        cpu.threads[0].running = true;
+        cpu.threads[1].running = true;
+        cpu.slice_left = 40;
+        cpu.charge_slice(1000);
+        cpu.cycle_count += 1000;
+        assert_eq!((cpu.slice_left, cpu.slice_debt[0]), (0, 960));
+        // Thread 1 gets every slice until it has had as much.
+        let mut slices = 0;
+        cpu.schedule();
+        while cpu.active_thread == 1 { slices += 1; cpu.cycle_count += 100; cpu.slice_left = 0; cpu.schedule(); }
+        assert_eq!(slices, 10);
+        // Nothing is owed to a thread that waits.
+        cpu.charge_slice(1000);
+        cpu.schedule();
+        cpu.threads[1].regs.waiting = true;
+        cpu.slice_left = 0;
+        cpu.schedule();
+        assert_eq!((cpu.active_thread, cpu.slice_debt[0]), (0, 0));
+    }
+
+    #[test]
     fn dsp_mode_3_multiplies_q31_on_the_fs2340_only() {
         for (fs2340, product) in [(true, 0x2000_0000), (false, 0)] {
             let mut cpu = dsp_cpu(fs2340);

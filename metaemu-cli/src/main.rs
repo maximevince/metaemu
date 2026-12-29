@@ -637,9 +637,9 @@ fn main() -> anyhow::Result<()> {
         Commands::ExportGhidra { update, out } => metaemu_core::ghidra_export::export(&UpdateImage::open(&update)?, &out),
         Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, dab_iq, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
-            let cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
+            let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
-            metaemu_core::fs2340::attach_dab_iq(&cpu, &dab_iq)?;
+            metaemu_core::fs2340::attach_dab_iq(&mut cpu, &dab_iq)?;
             if wifi || !net_fwd.is_empty() {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
                 metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;

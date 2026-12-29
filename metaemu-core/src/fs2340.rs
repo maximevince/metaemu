@@ -62,6 +62,9 @@ pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_du
     let boot = Boot { image: image.clone(), chain: chain_index, thread };
     let mut cpu = build(&boot, flash_dump, None)?;
     cpu.fs2340_boot = Some(Arc::new(boot));
+    if let Ok(list) = std::env::var("METAEMU_DAB_IQ") {
+        attach_dab_iq(&mut cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
+    }
     Ok(cpu)
 }
 
@@ -240,9 +243,6 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
     println!("[FS2340] chain {} ({}), modules={:?}", chain_index, chain.name, module_names);
     println!("[FS2340] loaded {loads} load(s) ({loaded_bytes} bytes), {fills} fill(s), {} setup write(s)",
         setup_writes.len());
-    if let Ok(list) = std::env::var("METAEMU_DAB_IQ") {
-        attach_dab_iq(&cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
-    }
     println!("[FS2340] type-3 words: {:08x?}", words);
     for &(t, entry, stack) in &selected {
         println!("[FS2340] starting T{} entry={:#010x} stack={:#010x}", t, entry, stack);
@@ -263,12 +263,21 @@ pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
 
 /// Let the DAB receiver hear recordings (unsigned 8-bit I/Q at 2.048 Msps), one
 /// per channel: `[FREQ_KHZ=]FILE`. Every other channel stays without a signal.
-pub fn attach_dab_iq(cpu: &MetaCpu, recordings: &[String]) -> Result<()> {
+///
+/// Reception needs the real speed of the core: the firmware programs the timer
+/// divider 0x04830140 with 0x154 for 1 MHz, so the core runs at 341 MHz, and
+/// the default of the emulator is too slow to decode the audio in time while
+/// the other thread is busy. `METAEMU_CPU_MHZ` overrides it.
+pub fn attach_dab_iq(cpu: &mut MetaCpu, recordings: &[String]) -> Result<()> {
     if recordings.is_empty() { return Ok(()); }
+    if std::env::var_os("METAEMU_CPU_MHZ").is_none() { cpu.cpu_mhz = CORE_MHZ; }
     let port = cpu.memory.get_peripheral(crate::peripherals::fs2340_radio::MCP).context("this machine has no FS2340 radio")?;
     let mut port = port.lock().unwrap();
     crate::peripherals::fs2340_radio::attach_recordings(port.as_any_mut(), recordings)
 }
+
+/// Core clock the firmware sets up (see [`attach_dab_iq`]).
+const CORE_MHZ: u32 = 341;
 
 /// Size of the picture returned by [`panel_rgb`].
 pub const PANEL_SIZE: (u32, u32) = (320, 240);
