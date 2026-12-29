@@ -246,6 +246,16 @@ impl TraceRing {
         self.head = (self.head + 1) & (TRACE_LEN - 1);
         if self.len < TRACE_LEN { self.len += 1; }
     }
+    /// The instructions `code` (address, word) of thread `t`.
+    #[inline]
+    pub fn push_run(&mut self, t: u8, code: &[(u32, u32)]) {
+        let first = code.len().min(TRACE_LEN - self.head);
+        let (a, b) = code.split_at(first);
+        for (e, &(pc, w)) in self.buf[self.head..].iter_mut().zip(a) { *e = (t, pc, w); }
+        for (e, &(pc, w)) in self.buf.iter_mut().zip(b) { *e = (t, pc, w); }
+        self.head = (self.head + code.len()) & (TRACE_LEN - 1);
+        self.len = (self.len + code.len()).min(TRACE_LEN);
+    }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
     /// Entries oldest -> newest.
@@ -352,6 +362,28 @@ impl Default for RegisterFile {
 }
 
 impl RegisterFile {
+    /// Blocked in a TXSTAT/TXSTATI read, and nothing is there to end it.
+    #[inline]
+    fn asleep(&self) -> bool {
+        if !self.waiting { return false; }
+        // Pending = what would release the thread's blocking read: a
+        // TXSTATI wait ignores background (TXSTAT) triggers such as a
+        // pending background kick, exactly like the read itself.
+        let pend_i = (self.tr[2] & self.tr[3]) | (self.tr[2] & 4);
+        let pend = if self.wait_i { pend_i } else { pend_i | self.tr[0] & self.tr[1] };
+        // Only such a thread is idle. (The old "pc >= 0x80000000 = spinning in
+        // ROM" heuristic skipped time while ROM API calls ran inside ISRs,
+        // refiring the tick forever.)
+        pend & 0xFFFF == 0
+    }
+
+    /// Pending external triggers (4-7) that want this thread. On the FS2340
+    /// every thread gets all of them and masks those of the others.
+    #[inline]
+    pub(crate) fn external_triggers(&self, fs2340: bool) -> u32 {
+        self.tr[2] & 0xF0 & if fs2340 { self.tr[3] } else { !0 }
+    }
+
     /// Take one background kick; the trigger stays set while more are pending.
     fn consume_background_kick(&mut self) {
         if self.tr[0] & self.tr[1] & 2 == 0 { return; }
@@ -657,6 +689,29 @@ mod fs2340_cpu_tests {
         cpu.slice_left = 0;
         cpu.schedule();
         assert_eq!((cpu.active_thread, cpu.slice_debt[0]), (0, 0));
+    }
+
+    #[test]
+    fn a_masked_trigger_or_a_sleeping_thread_costs_no_slice() {
+        let mut cpu = dsp_cpu(true);
+        cpu.threads[0].running = true;
+        cpu.threads[1].running = true;
+        // Trigger 4 reaches every thread; only thread 0 listens to it.
+        for t in 0..2 { cpu.threads[t].regs.tr[2] = 0x10; }
+        cpu.threads[0].regs.tr[3] = 0x10;
+        cpu.threads[1].regs.tr[3] = 1;
+        assert_eq!([0, 1].map(|t| cpu.threads[t].regs.external_triggers(true)), [0x10, 0]);
+        assert_eq!(cpu.threads[1].regs.external_triggers(false), 0x10);
+        // Thread 1 waits for its timer: the core stays with thread 0.
+        (cpu.threads[1].regs.waiting, cpu.threads[1].regs.wait_i) = (true, true);
+        cpu.slice_left = 0;
+        cpu.schedule();
+        assert_eq!(cpu.active_thread, 0);
+        // The timer trigger ends the wait.
+        cpu.threads[1].regs.tr[2] |= 1;
+        cpu.slice_left = 0;
+        cpu.schedule();
+        assert_eq!(cpu.active_thread, 1);
     }
 
     #[test]
@@ -1508,7 +1563,7 @@ impl MetaCpu {
                 match self.f2_native(t)? {
                     Some(StopReason::None) => continue,
                     Some(stop) => return Ok(stop),
-                    None => {}
+                    None => if crate::env_flag!("METAEMU_JIT_MISS_STATS") { self.f2_note_miss(t, line.insn, tp) },
                 }
             }
             if self.trace_enabled { self.trace.push((t as u8, pc, line.insn)); }
@@ -3395,7 +3450,8 @@ impl MetaCpu {
             if self.threads[t].running && !self.threads[t].halted {
                 let r = &self.threads[t].regs;
                 // External IRQs: check unmasked bits 4-7 in TXSTATI.
-                let pend_i = (r.tr[2] & 0xF0) != 0;
+                // The FS2340 raises them on every thread; TXMASKI tells whose they are.
+                let pend_i = r.external_triggers(self.memory.fs2340) != 0;
                 // Timer interrupt (bit 0): still respect mask (standard behavior).
                 let pend_timer = (r.tr[2] & r.tr[3] & 1) != 0;
                 if (pend_i || pend_timer) && t != self.active_thread as usize {
@@ -3442,18 +3498,7 @@ impl MetaCpu {
         // as idle lets the timebase jump to the next timer expiry so the kernel
         // scheduler runs the ready task (Strada 1: model the trigger, let the
         // firmware's own scheduler dispatch).
-        self.threads.iter().filter(|t| t.running).all(|t| {
-            let r = &t.regs;
-            // Pending = what would release the thread's blocking read: a
-            // TXSTATI wait ignores background (TXSTAT) triggers such as a
-            // pending background kick, exactly like the read itself.
-            let pend_i = ((r.tr[2] & r.tr[3]) | (r.tr[2] & 4)) & 0xFFFF != 0;
-            let pending = if r.waiting && r.wait_i { pend_i } else { pend_i || (r.tr[0] & r.tr[1]) & 0xFFFF != 0 };
-            // Only a thread blocked in a TXSTAT/TXSTATI read is idle. (The old
-            // "pc >= 0x80000000 = spinning in ROM" heuristic skipped time
-            // while ROM API calls ran inside ISRs, refiring the tick forever.)
-            !pending && r.waiting
-        })
+        self.threads.iter().filter(|t| t.running).all(|t| t.regs.asleep())
     }
     /// When every running thread is blocked waiting for a trigger, jump the
     /// timebase forward to the next timer expiry instead of spinning.
@@ -3505,7 +3550,7 @@ impl MetaCpu {
         // When blocked in a TXSTATI read (waiting && wait_i), the HW takes
         // any pending external IRQ regardless of TXMASKI, so we check
         // unmasked bits 4-7 in that case.
-        let ext_pend = (r.tr[2] & 0xF0) != 0;
+        let ext_pend = r.external_triggers(self.memory.fs2340) != 0;
         let pend = ((r.tr[2] & r.tr[3]) | (r.tr[2] & 4)) & 0xFFFF;
         let effective_pend = if r.waiting && r.wait_i {
             pend | (if ext_pend { 0xF0 } else { 0 })
@@ -3894,6 +3939,21 @@ impl MetaCpu {
             let wake = if t.regs.waiting && t.regs.istat { ik } else { bg || ik };
             t.running && !t.halted && wake
         }) { self.active_thread = n as u8; self.slice_left = self.slice_for(n); return; } }
+        // A sleeping thread issues nothing. One that is alone keeps the core;
+        // its slices end with the 64 instruction poll, so that native code is
+        // not interrupted twice.
+        if self.memory.fs2340 {
+            let mut awake = (1..=NUM_HW_THREADS).map(|i| (self.active_thread as usize + i) % NUM_HW_THREADS)
+                .filter(|&n| self.threads[n].running && !self.threads[n].halted && !self.threads[n].regs.asleep());
+            if let Some(n) = awake.next() {
+                if awake.next().is_none() {
+                    self.active_thread = n as u8;
+                    self.slice_debt[n] = 0;
+                    self.slice_left = 63 - (self.instruction_count & 63) as u32;
+                    return;
+                }
+            }
+        }
         for i in 1..=NUM_HW_THREADS {
             let n = (self.active_thread as usize + i) % NUM_HW_THREADS;
             if self.threads[n].running && !self.threads[n].halted && self.slice_debt[n] == 0 { self.active_thread = n as u8; self.slice_left = self.slice_for(n); return; }

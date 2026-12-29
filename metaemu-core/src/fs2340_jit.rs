@@ -54,6 +54,8 @@ struct Trace2 {
     /// The variant with any entry and exit, compiled when often needed.
     any: Option<TraceFn>,
     any_missed: Cell<u8>,
+    /// Trace of the same key built before this one.
+    older: u32,
     /// Last two successors: (key, trace).
     links: Cell<[(u32, u32); 2]>,
 }
@@ -119,6 +121,8 @@ impl Pool {
 #[derive(Default)]
 pub(super) struct Fs2340Jit {
     slots: Vec<(u32, u32)>,
+    /// Newest trace of each key, for those that lost their slot.
+    newest: HashMap<u32, u32>,
     hot: Vec<u16>,
     traces: Vec<Trace2>,
     /// Counts the times everything was dropped, to tell late results.
@@ -131,8 +135,9 @@ pub(super) struct Fs2340Jit {
     stamp: u64,
     epoch: Option<u32>,
     page_tab: Vec<usize>,
-    /// (native instructions, native runs, traces compiled, code re-checks).
-    stats: (u64, u64, u64, u64),
+    /// (native instructions, native runs, traces compiled, code re-checks,
+    /// traces found again).
+    stats: (u64, u64, u64, u64, u64),
 }
 
 #[inline]
@@ -170,6 +175,18 @@ impl MetaCpu {
         let s = slot_of(key);
         let (k, i) = self.f2.slots[s];
         if k == key && self.f2_valid(i) { return Some(i).filter(|&i| self.f2.traces[i as usize].f.is_some()); }
+        // Another trace took its place, or the code changed (back) since.
+        if k != EMPTY {
+            let mut j = self.f2.newest.get(&key).copied().unwrap_or(NONE);
+            while j != NONE {
+                if self.f2_valid(j) {
+                    self.f2.slots[s] = (key, j);
+                    self.f2.stats.4 += 1;
+                    return Some(j).filter(|&j| self.f2.traces[j as usize].f.is_some());
+                }
+                j = self.f2.traces[j as usize].older;
+            }
+        }
         self.f2.hot[s] += 1;
         if self.f2.hot[s] < self.jit_hot_min { return None; }
         self.f2.hot[s] = 0;
@@ -202,6 +219,7 @@ impl MetaCpu {
         self.f2.slots = vec![(EMPTY, NONE); SLOTS];
         self.f2.hot.resize(SLOTS, 0);
         self.f2.traces.clear();
+        self.f2.newest.clear();
         self.f2.resume = [(NONE, 0); NUM_HW_THREADS];
         self.f2.round += 1;
         self.f2.stamp = self.jit_stamp;
@@ -281,11 +299,12 @@ impl MetaCpu {
         // wrote (loop registers, masks, instruction set): no pass in line.
         let hw_loop = if by_branch || run.ends { 0 } else if r.ct[8] == pc && r.ct[9] == last { 2 } else if r.ct[5] == pc && r.ct[6] == last { 1 } else { 0 };
         let i = self.f2.traces.len() as u32;
+        let older = self.f2.newest.insert(run.first.key, i).unwrap_or(NONE);
         self.f2.traces.push(Trace2 {
             key: run.first.key, pc, insns: run.ops.iter().map(|o| (o.at, o.w)).collect(), page: run.first.page, gen: Cell::new(run.first.gen), epoch: run.first.epoch,
             start: run.start, code: run.code, prefix, taken, pass: if by_branch { taken[n] } else { prefix[n] } as u32, hw_loop,
             masks: matches!(run.ops.last().map(|o| o.op), Some(Op::Interp { .. } | Op::Swap { .. } | Op::Mov { dst: (U_TR, _), .. })),
-            f: None, any: None, any_missed: Cell::new(0), links: Cell::new([(EMPTY, NONE); 2]),
+            f: None, any: None, any_missed: Cell::new(0), older, links: Cell::new([(EMPTY, NONE); 2]),
         });
         self.f2.slots[slot_of(run.first.key)] = (run.first.key, i);
         if n != 0 { self.f2_send(i, pc, run.ops, Shape { any: false, hw_loop }); }
@@ -385,7 +404,7 @@ impl MetaCpu {
             if !th.running { continue; }
             let r = &th.regs;
             // Such a trigger takes the core at the next microsecond.
-            if i != t && !th.halted && (r.tr[2] & 0xF0 != 0 || r.tr[2] & r.tr[3] & 1 != 0) { return 0; }
+            if i != t && !th.halted && r.tr[2] & r.tr[3] & 0xF1 != 0 { return 0; }
             for v in [r.ct[4] as i32, r.ct[13] as i32] {
                 if v < 0 { cycles = cycles.min(v.unsigned_abs() as u64 * mhz - self.cycle_frac as u64); }
             }
@@ -453,7 +472,11 @@ impl MetaCpu {
             if k == s { self.f2.resume[t & 3] = (i, s); break; }
             let (q, r) = ((k - 1) / n, ((k - 1) % n + 1) as usize);
             let whole = r == n as usize;
-            if self.trace_enabled { for j in s..k { let o = tr.insns[(j % n) as usize]; self.trace.push((t as u8, o.0, o.1)); } }
+            if self.trace_enabled {
+                let mut from = s as usize;
+                for _ in 0..q { self.trace.push_run(t as u8, &tr.insns[from..]); from = 0; }
+                self.trace.push_run(t as u8, &tr.insns[from..r]);
+            }
             let part = if taken { tr.taken[r] as u32 } else if whole && next == tr.pc { tr.pass } else { tr.prefix[r] as u32 };
             cycles += q * tr.pass + part - tr.prefix[s as usize] as u32;
             last_cycles = part - tr.prefix[r - 1] as u32;
@@ -515,14 +538,68 @@ impl MetaCpu {
         Ok(Some(self.stop_reason))
     }
 
+    /// Why `f2_window` is 0.
+    #[cold]
+    fn f2_window_reason(&self, t: usize) -> String {
+        let ic = self.instruction_count;
+        if self.threads[t].regs.waiting && self.all_blocked() { return "event: all threads wait".into(); }
+        if matches!(self.hw_lock, Some((o, 2)) if o as usize != t) { return "event: LOCK2 of another thread".into(); }
+        for (i, th) in self.threads.iter().enumerate().filter(|(_, th)| th.running) {
+            let r = &th.regs;
+            if i != t && !th.halted && r.tr[2] & r.tr[3] & 0xF1 != 0 {
+                return format!("event: T{i} has trigger {:x}, mask {:x}, handler {}, waits {}", r.tr[2] & 0xF1, r.tr[3] & 0xF1, r.istat, r.waiting);
+            }
+            for (n, v) in [(4, r.ct[4] as i32), (13, r.ct[13] as i32)] {
+                if v < 0 && (v.unsigned_abs() as u64 * self.cpu_mhz as u64 - self.cycle_frac as u64) < MAX_CYCLES { return format!("event: timer CT{n} of T{i} expires"); }
+            }
+        }
+        if self.hle_scan_due() <= ic { "event: scan for native routines" } else { "event: scripted key" }.into()
+    }
+
+    /// METAEMU_JIT_MISS_STATS: what the interpreter runs, and why, every 200 M
+    /// instructions.
+    #[cold]
+    pub(super) fn f2_note_miss(&mut self, t: usize, w: u32, tp: &'static Template) {
+        use std::collections::HashMap;
+        thread_local! { static MISS: std::cell::RefCell<(u64, u64, u64, HashMap<(String, u32), (u64, u32)>)> = Default::default(); }
+        let pc = self.threads[t].regs.pc;
+        let why = if self.f2_window(t) == 0 { self.f2_window_reason(t) } else {
+            let mut defs: [Option<(u32, &'static Template)>; 16] = std::array::from_fn(|n| self.active_regs_ref().tdef(n));
+            if let Some((_, op, _)) = self.f2_op(w, pc, tp, &mut defs) { format!("translatable: {}", format!("{op:?}").split([' ', '(']).next().unwrap_or("")) }
+            else if tp.enc == Enc::Dtemplate { format!("no code: template of {}", defs[(tp.opc & 0xf) as usize].map_or("?", |d| d.1.name)) }
+            else { format!("no code: {} {:?} {:?}", tp.name, tp.enc, tp.ty) }
+        };
+        let (ic, native) = (self.instruction_count, self.f2.stats.0);
+        MISS.with_borrow_mut(|(from, nat, runs, map)| {
+            let e = map.entry((why, w)).or_default();
+            e.0 += 1;
+            e.1 = pc;
+            if ic < *from + 200_000_000 { return; }
+            let total: u64 = map.values().map(|e| e.0).sum();
+            eprintln!("[JITMISS] insn {ic}: {total} interpreted, {} native in {} runs; since the start {} compiled, {} found again, {} kept, round {}", native - *nat, self.f2.stats.1 - *runs, self.f2.stats.2, self.f2.stats.4, self.f2.traces.len(), self.f2.round);
+            let mut by: HashMap<&str, (u64, u64, u32, u32)> = HashMap::new();
+            for ((why, w), (n, pc)) in map.iter() {
+                let b = by.entry(why).or_default();
+                b.0 += n;
+                if *n > b.1 { (b.1, b.2, b.3) = (*n, *w, *pc); }
+            }
+            let mut v: Vec<_> = by.into_iter().collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.1.0));
+            for (why, (n, m, w, pc)) in v.iter().take(40) { eprintln!("[JITMISS] {:5.1}%  {why:<48} most: {w:08x} at {pc:08x} ({m})", *n as f64 * 100.0 / total as f64); }
+            (*from, *nat, *runs) = (ic, native, self.f2.stats.1);
+            map.clear();
+        });
+    }
+
     /// The next prologue may take a trigger: the masks were just written.
     fn f2_masks_changed(&self, t: usize) -> bool {
         let r = &self.threads[t].regs;
         r.waiting || !r.istat && r.tr[2] != 0
     }
 
-    /// (native instructions, native runs, traces compiled, code re-checks).
-    pub fn fs2340_jit_stats(&self) -> (u64, u64, u64, u64) { self.f2.stats }
+    /// (native instructions, native runs, traces compiled, code re-checks,
+    /// traces found again).
+    pub fn fs2340_jit_stats(&self) -> (u64, u64, u64, u64, u64) { self.f2.stats }
 }
 
 #[cfg(test)]
