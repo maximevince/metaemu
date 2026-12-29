@@ -22,6 +22,11 @@
 //! BSSID 02:4D:45:4D:55:01. Behind it is the user-mode NAT
 //! of `metaemu-netbridge` (DHCP 10.0.2.15, gateway 10.0.2.2).
 //!
+//! The FS2340's 88W8977 speaks the same protocol with another register map
+//! (`SD8977`): 32 data ports, a separate command port, multi-port transfers and
+//! the extended scan. Its firmware download is skipped as well: the card
+//! reports its firmware as running.
+//!
 //! `METAEMU_TRACE_SD8782=1` logs registers, commands and frames.
 
 /// Host side of the WiFi interface (same trait as Ethernet).
@@ -51,7 +56,14 @@ struct RegMap {
     dn_ld_cmd: u8,
     ports: usize,
     chip_id: u16,
+    /// Capabilities reported by GET_HW_SPEC.
+    fw_cap: u32,
 }
+
+const FW_CAP_BGN: u32 = 0x0B03;
+/// The chip runs the WPA supplicant. The FS2340 driver (0xb2246a58) tests this
+/// bit before it hands over the passphrase, and drops the passphrase without it.
+const FW_CAP_SUPPLICANT: u32 = 1 << 21;
 
 /// 88W8782 (mwifiex `mwifiex_reg_sd87xx`).
 static SD87XX: RegMap = RegMap {
@@ -61,7 +73,7 @@ static SD87XX: RegMap = RegMap {
     card_status: 0x30, fw_status: 0x60, io_port: 0x78,
     functions: 0, // what the older boards were brought up with
     cmd_port: None, up_ld_cmd: UP_LD, dn_ld_cmd: DN_LD,
-    ports: 16, chip_id: 0x8782,
+    ports: 16, chip_id: 0x8782, fw_cap: FW_CAP_BGN,
 };
 
 /// 88W8977 (mwifiex `mwifiex_reg_sd8977`), used by the FS2340. The firmware's
@@ -73,11 +85,16 @@ static SD8977: RegMap = RegMap {
     card_status: 0x5C, fw_status: 0xE8, io_port: 0xE4,
     functions: 2, // WLAN and Bluetooth
     cmd_port: Some((0x8000, 0xC0)), up_ld_cmd: 1 << 6, dn_ld_cmd: 1 << 7,
-    ports: 32, chip_id: 0x8977,
+    ports: 32, chip_id: 0x8977, fw_cap: FW_CAP_BGN | FW_CAP_SUPPLICANT,
 };
 
 /// I/O port base published in 0x78..0x7A (CMD53 address of port 0).
 const IO_PORT: u32 = 0x10000;
+
+/// CMD53 address bit selecting several data ports at once (new mode).
+const MULTI_PORT: u32 = 0x1000;
+/// SDIO block size the driver uses; packets in a multi-port transfer are padded to it.
+const BLOCK: usize = 256;
 
 const UP_LD: u8 = 1 << 0; // card -> host data ready
 const DN_LD: u8 = 1 << 1; // card ready for the next host write
@@ -85,6 +102,8 @@ const CARD_IO_READY: u8 = 0x08;
 const DN_LD_CARD_RDY: u8 = 0x01;
 const UP_LD_CARD_RDY: u8 = 0x02;
 const FW_READY: u16 = 0xFEDC;
+
+const BSS_TYPE_UAP: u8 = 1;
 
 const TYPE_DATA: u16 = 0;
 const TYPE_CMD: u16 = 1;
@@ -113,6 +132,10 @@ const CMD_802_11_SCAN_EXT: u16 = 0x0107;
 const CMD_SUPPLICANT_PMK: u16 = 0x00C4;
 const CMD_TX_RATE_QUERY: u16 = 0x007F;
 const CMD_RECONFIGURE_TX_BUFF: u16 = 0x00D9;
+
+const TLV_CHAN_LIST: u16 = 0x0101;
+const TLV_BSS_SCAN_RSP: u16 = 0x0156;
+const TLV_BSS_SCAN_INFO: u16 = 0x0157;
 
 // Events.
 const EVENT_LINK_SENSED: u32 = 0x0004; // (0x0003 is LINK_LOST)
@@ -159,8 +182,10 @@ pub struct Sd8782 {
     /// Packets waiting on each read port (complete SDIO packets).
     ports: [std::collections::VecDeque<Vec<u8>>; MAX_PORTS + 1],
     map: &'static RegMap,
-    /// Next data read port to use (1..15).
+    /// Next data read port to use, in turn from [`Self::first_data_port`].
     next_rd_port: usize,
+    /// The backend may hold frames that found their read port occupied.
+    rx_backlog: bool,
     pub backend: Option<std::sync::Arc<dyn EthBackend>>,
     pub irq: SdioIrq,
     pub rca: u16,
@@ -203,6 +228,7 @@ impl Sd8782 {
             ports: std::array::from_fn(|_| Default::default()),
             map,
             next_rd_port: 1,
+            rx_backlog: false,
             backend: None,
             irq: SdioIrq::new(),
             rca: 0,
@@ -239,7 +265,8 @@ impl Sd8782 {
         self.f1_regs[self.map.wr_bitmap..self.map.wr_bitmap + self.map.bitmap_len].fill(0xFF);
         if let Some(bt) = &mut self.bt { bt.reset(); }
         for q in self.ports.iter_mut() { q.clear(); }
-        self.next_rd_port = 1;
+        self.next_rd_port = self.first_data_port();
+        self.rx_backlog = false;
         self.associated = false;
         self.update_rd_regs();
         if trace() { eprintln!("[{}] initialized (fw status 0xFEDC, io port {:#x})", self.map.name, IO_PORT); }
@@ -290,6 +317,9 @@ impl Sd8782 {
         }
     }
 
+    /// Data ports start behind the control port, if that is one of them.
+    fn first_data_port(&self) -> usize { if self.map.cmd_port.is_some() { 0 } else { CTRL_PORT + 1 } }
+
     /// Queue carrying command responses and events.
     fn ctrl_queue(&self) -> usize {
         if self.map.cmd_port.is_some() { CMD_PORT } else { CTRL_PORT }
@@ -320,6 +350,7 @@ impl Sd8782 {
     pub fn tick(&mut self, now_us: u64) {
         self.now_us = now_us;
         if let Some(bt) = &mut self.bt { bt.tick(now_us); }
+        if self.rx_backlog && self.ports[self.next_rd_port].is_empty() { self.poll_net(); }
         if self.upld_deadline.is_some_and(|d| now_us >= d) {
             self.upld_deadline = None;
             let up_ld = self.up_ld_bits();
@@ -339,9 +370,16 @@ impl Sd8782 {
     pub fn poll_net(&mut self) {
         let Some(b) = self.backend.clone() else { return };
         if !self.associated { while b.recv().is_some() {} return; }
+        // The 8977 holds one packet per port; what does not fit waits.
+        let one_per_port = self.map.cmd_port.is_some();
         let queued: usize = self.ports[1..].iter().map(|q| q.len()).sum();
         let mut room = 32usize.saturating_sub(queued);
-        while room > 0 {
+        self.rx_backlog = false;
+        while room > 0 || one_per_port {
+            if one_per_port && !self.ports[self.next_rd_port].is_empty() {
+                self.rx_backlog = true;
+                break;
+            }
             let Some(f) = b.recv() else { break };
             if f.len() < 14 { continue; }
             // RxPD (20 bytes) + 802.3 frame.
@@ -353,10 +391,10 @@ impl Sd8782 {
             body[13] = (-90i8) as u8;                                    // nf
             body.extend_from_slice(&f);
             let port = self.next_rd_port;
-            self.next_rd_port = if port >= self.map.ports - 1 { 1 } else { port + 1 };
+            self.next_rd_port = if port >= self.map.ports - 1 { self.first_data_port() } else { port + 1 };
             if trace() { eprintln!("[{}] RX frame {}B -> port {}", self.map.name, f.len(), port); }
             self.push_packet(port, TYPE_DATA, &body);
-            room -= 1;
+            room = room.saturating_sub(1);
         }
     }
 
@@ -431,6 +469,29 @@ impl Sd8782 {
         (addr & 0x1_F000 == IO_PORT).then(|| addr as usize & (self.map.ports - 1))
     }
 
+    /// Data ports of a multi-port CMD53 on chips with a command port: address
+    /// bit 12 set, port count - 1 in bits 8.., first port in the low bits
+    /// (mwifiex `SDIO_MPA_ADDR_BASE`, "new mode").
+    fn port_group(&self, addr: u32) -> Option<impl Iterator<Item = usize>> {
+        let ports = self.map.ports;
+        let first = addr as usize & 0xFF;
+        let count = (addr as usize >> 8 & 0xF) + 1;
+        (self.map.cmd_port.is_some() && addr & 0x1_F000 == IO_PORT | MULTI_PORT)
+            .then(|| (first..first + count).map(move |p| p % ports))
+    }
+
+    /// After a port read: drop the upload bits that are served, or interrupt
+    /// again for the packets still waiting.
+    fn ports_read(&mut self) {
+        self.update_rd_regs();
+        let up_ld = self.up_ld_bits();
+        self.f1_regs[self.map.host_int_status] &= !(UP_LD | self.map.up_ld_cmd) | up_ld;
+        if up_ld != 0 && self.upld_deadline.is_none() {
+            self.upld_deadline = Some(self.now_us + upld_latency_us());
+        }
+        self.update_irq();
+    }
+
     /// Data for a CMD53 read of `total` bytes.
     pub fn cmd53_read(&mut self, total: usize) -> Vec<u8> {
         let Some(x) = self.xfer.as_ref() else { return vec![0xFF; total] };
@@ -451,15 +512,21 @@ impl Sd8782 {
                     }
                 };
                 out.resize(total, 0);
-                self.update_rd_regs();
-                let up_ld = self.up_ld_bits();
-                self.f1_regs[self.map.host_int_status] &= !(UP_LD | self.map.up_ld_cmd) | up_ld;
-                if up_ld == 0 {
-                } else if self.upld_deadline.is_none() {
-                    // More packets queued: interrupt again for the next one.
-                    self.upld_deadline = Some(self.now_us + upld_latency_us());
+                self.ports_read();
+                return out;
+            }
+            if let Some(group) = self.port_group(addr) {
+                // Each packet starts on a block boundary.
+                let mut out = Vec::with_capacity(total);
+                for port in group {
+                    let Some(p) = self.ports[port].pop_front() else { continue };
+                    if trace() { eprintln!("[{}] host read port {} ({}B, aggregated)", self.map.name, port, p.len()); }
+                    self.rx_frames += 1;
+                    out.extend_from_slice(&p);
+                    out.resize(out.len().next_multiple_of(BLOCK), 0);
                 }
-                self.update_irq();
+                out.resize(total, 0);
+                self.ports_read();
                 return out;
             }
         }
@@ -501,6 +568,18 @@ impl Sd8782 {
                 return;
             }
         }
+        if let Some(group) = (func == 1).then(|| self.port_group(addr)).flatten() {
+            let mut rest = &data[..];
+            for port in group {
+                let Some(len) = rest.first_chunk::<2>().map(|l| u16::from_le_bytes(*l) as usize) else { break };
+                if trace() { eprintln!("[{}] host write port {} ({}B, aggregated)", self.map.name, port, len); }
+                self.host_packet(port, rest);
+                rest = rest.get(len.max(1).next_multiple_of(BLOCK)..).unwrap_or(&[]);
+            }
+            self.f1_regs[self.map.host_int_status] |= DN_LD;
+            self.update_irq();
+            return;
+        }
         for (i, &b) in data.iter().enumerate() {
             let a = if op_inc { addr as usize + i } else { addr as usize };
             self.reg_write(func, a, b);
@@ -514,6 +593,8 @@ impl Sd8782 {
     pub fn interrupt_pending(&self) -> bool {
         self.f1_regs[self.map.host_int_status] & self.f1_regs[self.map.host_int_mask] != 0
     }
+
+    pub fn chip_name(&self) -> &'static str { self.map.name }
 
     pub(crate) fn functions(&self) -> u8 { self.map.functions }
 
@@ -548,6 +629,12 @@ impl Sd8782 {
         let plen = u16::from_le_bytes([pd[2], pd[3]]) as usize;
         let poff = u16::from_le_bytes([pd[4], pd[5]]) as usize;
         if poff + plen > pd.len() || plen < 14 { return; }
+        // The 8977 driver also runs a setup access point (bss_type 1); its
+        // clients are not on the emulated network.
+        if self.map.cmd_port.is_some() && pd[0] & 0xF == BSS_TYPE_UAP {
+            if trace() { eprintln!("[{}] access point frame {}B dropped", self.map.name, plen); }
+            return;
+        }
         let frame = pd[poff..poff + plen].to_vec();
         if trace() { eprintln!("[{}] TX frame {}B (assoc={})", self.map.name, plen, self.associated); }
         if self.associated {
@@ -568,7 +655,7 @@ impl Sd8782 {
         let seq = u16::from_le_bytes([c[4], c[5]]);
         let payload = &c[8..c.len().min(u16::from_le_bytes([c[2], c[3]]) as usize).max(8)];
         if trace() {
-            eprintln!("[{}] CMD {:#06x} seq {} ({}B)", self.map.name, cmd, seq, c.len());
+            eprintln!("[{}] {}us CMD {:#06x} seq {} ({}B)", self.map.name, self.now_us, cmd, seq, c.len());
             if crate::env_flag!("METAEMU_TRACE_SD8782_HEX") {
                 let h: Vec<String> = c.iter().map(|b| format!("{:02x}", b)).collect();
                 eprintln!("[{}]   {}", self.map.name, h.join(" "));
@@ -583,7 +670,12 @@ impl Sd8782 {
                 (r, None)
             }
             CMD_802_11_SCAN => (self.scan_response(), None),
-            CMD_802_11_SCAN_EXT => (payload.to_vec(), Some((EVENT_EXT_SCAN_REPORT, self.ext_scan_report()))),
+            CMD_802_11_SCAN_EXT => {
+                // Scan type 0: the report comes before the command response.
+                let report = self.ext_scan_report(payload);
+                self.push_event(EVENT_EXT_SCAN_REPORT, &report);
+                (payload.get(..4).unwrap_or(&[0; 4]).to_vec(), None)
+            }
             CMD_802_11_ASSOCIATE => {
                 self.associated = true;
                 // ieee_types_assoc_rsp: capability, status 0, AID, then IEs.
@@ -660,7 +752,7 @@ impl Sd8782 {
         r.extend_from_slice(&1u16.to_le_bytes());      // number_of_antenna
         r.extend_from_slice(&0x0E0B_4B0Eu32.to_le_bytes()); // fw_release_number 14.75.11.14
         r.extend_from_slice(&[0u8; 12]);               // reserved_1..3
-        r.extend_from_slice(&0x0000_0B03u32.to_le_bytes()); // fw_cap_info: bg + n
+        r.extend_from_slice(&self.map.fw_cap.to_le_bytes()); // fw_cap_info
         r.extend_from_slice(&0x0042_0000u32.to_le_bytes()); // dot_11n_dev_cap
         r.push(0x11);                                  // dev_mcs_support 1x1
         r.extend_from_slice(&self.mp_end_port().to_le_bytes()); // mp_end_port
@@ -711,28 +803,46 @@ impl Sd8782 {
         r
     }
 
-    fn ext_scan_report(&self) -> Vec<u8> {
-        // mwifiex_event_scan_result: event_id u16, bss_index u8, bss_type u8,
-        // more_event u8, reserved[3], buf_size u16, num_of_set u8, then
-        // {TLV 0x0101 BSS_SCAN_RSP(ies...)} + {TLV 0x0102 BSS_SCAN_INFO}.
-        let bss = self.bss_entry();
+    /// Rest of the extended scan report event behind the event id: the access
+    /// point, if the command's channel list covers it.
+    fn ext_scan_report(&self, command: &[u8]) -> Vec<u8> {
+        // mwifiex_event_scan_result: more_event u8, reserved[3], buf_size u16,
+        // num_of_set u8, then per network the TLVs BSS_SCAN_RSP {bssid, beacon
+        // body} and BSS_SCAN_INFO.
         let mut body = Vec::new();
-        body.extend_from_slice(&0x0101u16.to_le_bytes());
-        body.extend_from_slice(&((bss.len() - 2) as u16).to_le_bytes());
-        body.extend_from_slice(&bss[2..]);
-        body.extend_from_slice(&0x0102u16.to_le_bytes());
-        body.extend_from_slice(&14u16.to_le_bytes());
-        body.extend_from_slice(&(-40i16).to_le_bytes()); // rssi
-        body.extend_from_slice(&(-90i16).to_le_bytes()); // anpi
-        body.push(AP_CHANNEL); body.push(0);             // cca busy fraction, radio type
-        body.extend_from_slice(&[0, AP_CHANNEL]);        // band, channel
-        body.extend_from_slice(&0u64.to_le_bytes()[..6]); // tsf (partial)
-        let mut r = vec![0, 0, 0, 0, 0, 0];
+        let channels = find_tlv(command.get(4..).unwrap_or(&[]), TLV_CHAN_LIST);
+        let found = channels.is_none_or(|l| l.chunks_exact(7).any(|c| c[0] & 3 == 0 && c[1] == AP_CHANNEL));
+        if found {
+            let bss = self.bss_entry();
+            // The legacy entry has its size in front and the RSSI behind the BSSID.
+            let (bssid, beacon) = (&bss[2..8], &bss[9..]);
+            body.extend_from_slice(&TLV_BSS_SCAN_RSP.to_le_bytes());
+            body.extend_from_slice(&((bssid.len() + beacon.len()) as u16).to_le_bytes());
+            body.extend_from_slice(bssid);
+            body.extend_from_slice(beacon);
+            body.extend_from_slice(&TLV_BSS_SCAN_INFO.to_le_bytes());
+            body.extend_from_slice(&16u16.to_le_bytes());
+            body.extend_from_slice(&(-40i16).to_le_bytes()); // rssi
+            body.extend_from_slice(&(-90i16).to_le_bytes()); // anpi
+            body.extend_from_slice(&[0, 0, AP_CHANNEL, 0]);  // channel load, 2.4 GHz, channel
+            body.extend_from_slice(&0u64.to_le_bytes());     // tsf
+        }
+        let mut r = vec![0, 0, 0, 0];
         r.extend_from_slice(&(body.len() as u16).to_le_bytes());
-        r.push(1);
+        r.push(u8::from(found));
         r.extend_from_slice(&body);
         r
     }
+}
+
+/// Value of the first TLV of type `want`.
+fn find_tlv(mut tlvs: &[u8], want: u16) -> Option<&[u8]> {
+    while let [t0, t1, l0, l1, rest @ ..] = tlvs {
+        let len = u16::from_le_bytes([*l0, *l1]) as usize;
+        if u16::from_le_bytes([*t0, *t1]) == want { return rest.get(..len); }
+        tlvs = rest.get(len..)?;
+    }
+    None
 }
 
 /// Tiny helper to run a closure on a value and return it.
@@ -748,4 +858,175 @@ fn upld_latency_us() -> u64 {
 fn trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| crate::env_flag!("METAEMU_TRACE_SD8782"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Net { to_card: Mutex<VecDeque<Vec<u8>>>, sent: Mutex<Vec<Vec<u8>>> }
+    impl EthBackend for Net {
+        fn send(&self, frame: Vec<u8>) { self.sent.lock().unwrap().push(frame); }
+        fn recv(&self) -> Option<Vec<u8>> { self.to_card.lock().unwrap().pop_front() }
+    }
+
+    fn card() -> (Sd8782, Arc<Net>) {
+        let mut c = Sd8782::new_sd8977();
+        let net = Arc::new(Net::default());
+        c.attach(net.clone());
+        // As the FS2340 driver leaves them: clear on read, all four sources.
+        c.cmd52(true, 1, 0x04, 0xFF);
+        c.cmd52(true, 1, 0x08, 0xC3);
+        (c, net)
+    }
+
+    fn read(c: &mut Sd8782, addr: u32, len: usize) -> Vec<u8> {
+        c.cmd53_start(false, 1, addr, len, true, false);
+        c.cmd53_read(len)
+    }
+
+    fn write(c: &mut Sd8782, addr: u32, data: &[u8]) {
+        c.cmd53_start(true, 1, addr, data.len(), true, false);
+        c.cmd53_feed(data);
+        c.cmd53_finish(true, 1, addr, false);
+    }
+
+    fn packet(ty: u16, body: &[u8]) -> Vec<u8> {
+        let mut p = (body.len() as u16 + 4).to_le_bytes().to_vec();
+        p.extend_from_slice(&ty.to_le_bytes());
+        p.extend_from_slice(body);
+        p.resize(p.len().next_multiple_of(BLOCK), 0);
+        p
+    }
+
+    /// Send a host command and return the response's {command, result, body}.
+    fn command(c: &mut Sd8782, cmd: u16, body: &[u8]) -> (u16, u16, Vec<u8>) {
+        let mut b = cmd.to_le_bytes().to_vec();
+        b.extend_from_slice(&(body.len() as u16 + 8).to_le_bytes());
+        b.extend_from_slice(&[7, 0, 0, 0]);
+        b.extend_from_slice(body);
+        write(c, IO_PORT | 0x8000, &packet(TYPE_CMD, &b));
+        c.tick(c.now_us + 1000);
+        assert!(c.interrupt_pending());
+        let (ty, r) = control(c);
+        assert_eq!(ty, TYPE_CMD);
+        assert_eq!(r[4..6], [7, 0]);
+        (u16::from_le_bytes([r[0], r[1]]), u16::from_le_bytes([r[6], r[7]]), r[8..].to_vec())
+    }
+
+    /// Read the waiting packet from the command port.
+    fn control(c: &mut Sd8782) -> (u16, Vec<u8>) {
+        let len = u16::from_le_bytes([c.cmd52(false, 1, 0xC0, 0), c.cmd52(false, 1, 0xC1, 0)]) as usize;
+        assert!(len > 4);
+        let p = read(c, IO_PORT | 0x8000, len.next_multiple_of(BLOCK));
+        assert_eq!(u16::from_le_bytes([p[0], p[1]]) as usize, len);
+        (u16::from_le_bytes([p[2], p[3]]), p[4..len].to_vec())
+    }
+
+    fn bitmap(c: &mut Sd8782) -> u32 {
+        u32::from_le_bytes(std::array::from_fn(|i| c.cmd52(false, 1, 0x10 + i as u32, 0)))
+    }
+
+    fn frame(tag: u8, len: usize) -> Vec<u8> { vec![tag; len] }
+
+    fn tx(bss: u8, f: &[u8]) -> Vec<u8> {
+        let mut b = vec![bss, 0];
+        b.extend_from_slice(&(f.len() as u16).to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.resize(24, 0);
+        b.extend_from_slice(f);
+        packet(TYPE_DATA, &b)
+    }
+
+    #[test]
+    fn sd8977_commands_use_the_command_port() {
+        let (mut c, _) = card();
+        let (cmd, result, spec) = command(&mut c, CMD_GET_HW_SPEC, &[0; 63]);
+        assert_eq!((cmd, result), (0x8003, 0));
+        assert_eq!(spec[2..4], [0x77, 0x89]);
+        assert_eq!(spec[8..14], STA_MAC);
+        assert_ne!(u32::from_le_bytes(spec[34..38].try_into().unwrap()) & FW_CAP_SUPPLICANT, 0);
+        assert_eq!(bitmap(&mut c), 0); // nothing on the data ports
+    }
+
+    #[test]
+    fn sd8977_extended_scan_reports_the_network_on_its_channel() {
+        let (mut c, _) = card();
+        c.ssid = b"net".to_vec();
+        for (channel, sets) in [(AP_CHANNEL, 1), (AP_CHANNEL + 1, 0)] {
+            let mut b = vec![0; 4];
+            b.extend_from_slice(&[0x01, 0x01, 7, 0, 0, channel, 0, 0, 0, 0xC8, 0]);
+            let mut cmd = CMD_802_11_SCAN_EXT.to_le_bytes().to_vec();
+            cmd.extend_from_slice(&[8 + b.len() as u8, 0, 1, 0, 0, 0]);
+            cmd.extend_from_slice(&b);
+            write(&mut c, IO_PORT | 0x8000, &packet(TYPE_CMD, &cmd));
+            let (ty, e) = control(&mut c);
+            assert_eq!((ty, e[0], e[10]), (TYPE_EVENT, EVENT_EXT_SCAN_REPORT as u8, sets));
+            assert_eq!(u16::from_le_bytes([e[8], e[9]]) as usize, e.len() - 11);
+            if sets == 1 {
+                let bss = find_tlv(&e[11..], TLV_BSS_SCAN_RSP).unwrap();
+                assert_eq!(bss[..6], AP_BSSID);
+                assert_eq!(bss[18..23], *b"\0\x03net"); // behind timestamp, interval, capability
+                assert_eq!(find_tlv(&e[11..], TLV_BSS_SCAN_INFO).unwrap()[6], AP_CHANNEL);
+            }
+            assert_eq!(control(&mut c).0, TYPE_CMD);
+        }
+    }
+
+    #[test]
+    fn sd8977_receives_from_port_0_with_one_packet_per_port() {
+        let (mut c, net) = card();
+        c.associated = true;
+        for i in 0..40 { net.to_card.lock().unwrap().push_back(frame(i, 60 + i as usize)); }
+        c.poll_net();
+        assert_eq!(bitmap(&mut c), u32::MAX);
+        let p = read(&mut c, IO_PORT, 256);
+        assert_eq!(p[4 + 20], 0);
+        c.tick(1000); // the frames past the 32nd wait for a free port
+        assert_eq!(bitmap(&mut c), u32::MAX);
+        assert_eq!(read(&mut c, IO_PORT, 256)[4 + 20], 32);
+    }
+
+    #[test]
+    fn sd8977_aggregated_transfers_carry_one_packet_per_block_group() {
+        let (mut c, net) = card();
+        c.associated = true;
+        net.to_card.lock().unwrap().extend([frame(1, 60), frame(2, 600), frame(3, 60)]);
+        c.poll_net();
+        assert_eq!(bitmap(&mut c), 0b111);
+        // Three ports from port 0: 256 + 768 + 256 bytes.
+        let p = read(&mut c, IO_PORT | 0x1000 | 2 << 8, 1280);
+        assert_eq!((p[24], p[256 + 24], p[1024 + 24]), (1, 2, 3));
+        assert_eq!(bitmap(&mut c), 0);
+
+        let data = [tx(0, &frame(4, 60)), tx(0, &frame(5, 600)), tx(0, &frame(6, 60))].concat();
+        write(&mut c, IO_PORT | 0x1000 | 2 << 8 | 31, &data);
+        assert_eq!(*net.sent.lock().unwrap(), [frame(4, 60), frame(5, 600), frame(6, 60)]);
+    }
+
+    #[test]
+    fn sd8782_keeps_port_0_for_control_packets() {
+        let mut c = Sd8782::new();
+        let net = Arc::new(Net::default());
+        c.attach(net.clone());
+        c.associated = true;
+        net.to_card.lock().unwrap().extend((0..16).map(|i| frame(i, 60)));
+        c.poll_net();
+        assert_eq!((c.cmd52(false, 1, 0x04, 0), c.cmd52(false, 1, 0x05, 0)), (0xFE, 0xFF));
+        assert_eq!(read(&mut c, IO_PORT + 1, 256)[4 + 20], 0);
+        assert_eq!(c.ports[1].len(), 1); // the 16th frame wrapped to port 1
+    }
+
+    #[test]
+    fn sd8977_access_point_frames_stay_off_the_network() {
+        let (mut c, net) = card();
+        c.associated = true;
+        write(&mut c, IO_PORT, &tx(BSS_TYPE_UAP, &frame(1, 60)));
+        assert!(net.sent.lock().unwrap().is_empty());
+        write(&mut c, IO_PORT + 1, &tx(0, &frame(2, 60)));
+        assert_eq!(net.sent.lock().unwrap().len(), 1);
+    }
 }

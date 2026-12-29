@@ -1,0 +1,12 @@
+# Wi-Fi (Marvell MLAN driver for the SD8977) on FS2340 V4.5.13. Addresses are execution PCs.
+# Names follow the public mwifiex/MLAN sources where the behaviour matches.
+# KIND	ADDRESS	NAME	TEXT
+func	b211004c	wifiChipEnable	wifiChipEnable(user, on): keeps a bit mask of users of the card; powers it up or down on the first or last one (named by its log string).
+func	b2289efc	moal_ioctl	moal_ioctl(handle, bss, group, action, buffer, length): sends an MLAN ioctl; action 1 = set, 2 = get.
+func	b2290178	wlan_connect_bssid	Connects by BSSID; otherwise as wlan_connect_ssid.
+func	b2290904	wlan_connect_ssid	wlan_connect_ssid(ctx, ssid, auth, cipher, key): authentication mode 0x60001, WEP keys 0x60004 or passphrase 0x60005, directed scan and network search 0x20008 (repeated on failure), association 0x20001.
+func	b2246a58	wlan_sec_ioctl_passphrase	Ioctl 0x60005. Returns success without doing anything unless bit 21 of fw_cap_info (GET_HW_SPEC) says that the chip has a supplicant; otherwise sends command 0xc4.
+func	b226b098	wlan_bss_ioctl_find_bss	Ioctl 0x20008. With a chip supplicant it first reads the profile back with command 0xc4.
+func	b2236e00	wlan_prepare_cmd	wlan_prepare_cmd(priv, command, action, oid, ioctl, data): queues a host command.
+func	b2233788	wlan_cmd_supplicant_pmk	Builds host command 0xc4 (SUPPLICANT_PMK).
+func	b2234b50	wlan_ret_supplicant_pmk	Handles the response to host command 0xc4.

@@ -40,6 +40,11 @@ use crate::peripherals::fs2340_gpio::{Fs2340Gpio, WLAN_IRQ_PIN};
 use crate::peripherals::sd8782::Sd8782;
 
 pub const DW_MMC_BASE: u32 = 0x0206_2000;
+/// WLAN card host of the FS2340.
+pub const DW_MMC_FS2340_BASE: u32 = 0x0201_4800;
+
+/// Base address of the host the WLAN card is fitted to.
+pub fn host_base(fs2340: bool) -> u32 { if fs2340 { DW_MMC_FS2340_BASE } else { DW_MMC_BASE } }
 
 // ---- DesignWare MMC register offsets ----------------------------------
 
@@ -223,7 +228,7 @@ impl DwMmc {
         irq: std::sync::Arc<std::sync::Mutex<crate::peripherals::SystemIrqController>>,
         gpio: std::sync::Arc<std::sync::Mutex<Fs2340Gpio>>,
     ) -> Self {
-        let mut host = Self::new(0x0201_4800);
+        let mut host = Self::new(DW_MMC_FS2340_BASE);
         host.irq = Some(irq);
         // sdHostInit installs sdHostIsr (0xb21b2a2c) as interrupt 24 of the
         // peripheral group, which starts at line 64 (the NOR serial port is
