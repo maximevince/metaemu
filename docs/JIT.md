@@ -479,3 +479,44 @@ trace), `METAEMU_JIT_NO_EXT=1` (esclude `ext.rs`). Non hanno più effetto:
 `METAEMU_JIT_NO_TMAC`, `_NO_DRAM`, `_TMPL`, `_INTERP_WIDE`, `_NO_INTERP`,
 `_NO_TAILEXEC`, `_NO_BITOP`. `METAEMU_JIT_NO_RAMLD=1` toglie ora le finestre sia ai
 load sia agli store.
+
+## 2026-12-29 — FS2340: native code identical to the interpreter
+
+`fs2340_jit.rs` translates the MiniM, META and DSP code of the FS2340 with the
+same compiler (`jit/mod.rs`, `jit/ext.rs`). The difference from the FS2026: the
+result is identical to the interpreter, instruction by instruction, including
+time.
+
+- **Windows.** Native code starts right after `step_prologue` and stops where the
+  interpreter would have something to do besides counting (`f2_window`): a
+  multiple of 64 instructions, the end of the thread's turn, an IRQ batch, a timer
+  deadline, a scheduled key, the HLE scan. Counters, cycles and timers then get
+  the values the interpreter would have given them. The switch can happen at any
+  instruction, even in the middle of a trace (variant `any`, with a jump table at
+  the entry).
+- **Background compilation** (1-4 threads, batches of 32 traces); meanwhile the
+  address stays interpreted. `METAEMU_JIT_SYNC=1` waits for every trace,
+  `METAEMU_JIT_HOT=n` changes the threshold (300).
+- **Memory**: a table with one entry per 4 KiB page (host minus guest, 0 = not RAM).
+- **Traces end** at writes to loop registers, trigger masks and `TXPRIVEXT`
+  (CT.29), which selects between MiniM and META.
+- **HLE scan**: every 200 M instructions it stopped everything for 290 ms and
+  threw the translations away. It now looks only at pages written since the
+  previous scan and, if it finds nothing new, the translations stay valid.
+
+**Checks.** `jit_fuzz_fs2340` runs random programs (jumps, hardware loops, faults,
+code that overwrites itself) with both and compares the registers of the two
+threads, memory, code, counters and timers: 380,000 cases with 7 seeds, 0
+differences. It also found an interpreter error: the MAC fast path read
+A0/A1.8-15 from the active thread instead of thread 0. With the firmware: state,
+log, pictures and WAV identical for 1 G instructions.
+
+| Test | interpreter | native |
+|---|---|---|
+| Boot and USB playback, 1 G instructions | 43.5 s | 13.3 s |
+| Steady playback | 26 M/s | about 115 M/s |
+| Live audio in the UI | 56-61% of real time | 100%, no gaps after the first 2 s |
+
+Diagnostics: `METAEMU_NO_JIT_NATIVE=1` interprets everything;
+`METAEMU_DIGEST=from:to:every[:r]` prints hashes of the registers (`:r` also the
+values) to find the first difference between two runs.

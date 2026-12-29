@@ -60,8 +60,10 @@ binding to anything but the loopback address.
 - **JIT (FS2026).** With breakpoints only, native code stays in use and is
   recompiled around them. Watchpoints, steps, held threads and the last 65,536
   instructions before an `until` target use the interpreter. The JIT polls
-  interrupts less often, so timing then differs slightly from a free run. The
-  FS2340 has no JIT.
+  interrupts less often, so timing then differs slightly from a free run.
+- **JIT (FS2340).** Free runs use native code with exactly the timing of the
+  interpreter. Under the debugger everything is interpreted (about 23 million
+  instructions per second), with the same result.
 - Breakpoints do not stop inside a handler the emulator itself calls to deliver
   an inter-thread message (FS2026 only).
 
