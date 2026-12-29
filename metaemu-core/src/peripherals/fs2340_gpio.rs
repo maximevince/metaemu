@@ -61,7 +61,8 @@ impl Fs2340Gpio {
 
 impl Peripheral for Fs2340Gpio {
     fn read32(&mut self, address: u32) -> Result<u32, String> {
-        Ok(self.reg(address.wrapping_sub(BANK2) & 0x1c))
+        let offset = address.wrapping_sub(BANK2) & 0x1c;
+        Ok(if offset == INPUT { with_knob(2, self.reg(INPUT)) } else { self.reg(offset) })
     }
 
     fn write32(&mut self, address: u32, value: u32) -> Result<(), String> {
@@ -83,6 +84,48 @@ impl Peripheral for Fs2340Gpio {
 
     fn name(&self) -> &str { "fs2340-gpio2" }
     fn base_addr(&self) -> u32 { BANK2 }
+    fn size(&self) -> u32 { 0x20 }
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+}
+
+/// The two contacts of the tuning knob as (bank, pin). The key scanner's
+/// configuration names them GPIO 0x34 and 0x36; the firmware numbers bank 0
+/// pin 0 as GPIO 5. They are active low and polled, without a pin interrupt.
+pub(crate) const KNOB_PINS: [(usize, u32); 2] = [(2, 15), (3, 1)];
+
+/// `value` of a bank's input register with the knob contacts filled in.
+fn with_knob(bank: usize, value: u32) -> u32 {
+    let (mask, closed) = super::panel_gpio(bank);
+    value & !mask | mask & !closed
+}
+
+/// Bank 3. Only the tuning knob contact is modelled.
+pub(crate) struct Fs2340KnobGpio {
+    registers: [u32; 8],
+}
+
+const BANK3: u32 = 0x0201_30b0;
+
+impl Fs2340KnobGpio {
+    pub(crate) fn new() -> Self { Self { registers: [0; 8] } }
+}
+
+impl Peripheral for Fs2340KnobGpio {
+    fn read32(&mut self, address: u32) -> Result<u32, String> {
+        let offset = address.wrapping_sub(BANK3) & 0x1c;
+        let value = self.registers[offset as usize / 4];
+        Ok(if offset == INPUT { with_knob(3, value) } else { value })
+    }
+
+    fn write32(&mut self, address: u32, value: u32) -> Result<(), String> {
+        let offset = address.wrapping_sub(BANK3) & 0x1c;
+        if offset != INPUT { self.registers[offset as usize / 4] = value; }
+        Ok(())
+    }
+
+    fn name(&self) -> &str { "fs2340-gpio3" }
+    fn base_addr(&self) -> u32 { BANK3 }
     fn size(&self) -> u32 { 0x20 }
     fn as_any(&self) -> &dyn Any { self }
     fn as_any_mut(&mut self) -> &mut dyn Any { self }

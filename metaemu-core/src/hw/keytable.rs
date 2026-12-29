@@ -27,6 +27,8 @@ pub struct Key { pub ch: usize, pub idx: i32, pub code: u16 }
 pub struct KeyTable {
     /// Ladder thresholds (ascending ADC counts).
     pub thresholds: Vec<u16>,
+    /// Thresholds of the second ladder, when it is calibrated on its own.
+    pub thresholds2: Option<Vec<u16>>,
     pub keys: Vec<Key>,
 }
 
@@ -50,12 +52,44 @@ impl KeyTable {
             let mut n = 1;
             while n < 11 && off + 2 * n + 2 <= d.len() && w(off + 2 * n) > w(off + 2 * n - 2) && w(off + 2 * n) <= 1023 { n += 1; }
             if !(5..=10).contains(&n) || off + 4 * n > d.len() || (0..n).any(|i| w(off + 2 * i).abs_diff(w(off + 2 * (n + i))) > tol) { continue; }
-            let t = Self { thresholds: (0..n).map(|i| w(off + 2 * i)).collect(), keys: Self::entries(d, off, n) };
+            let t = Self { thresholds: (0..n).map(|i| w(off + 2 * i)).collect(), thresholds2: None, keys: Self::entries(d, off, n) };
             // Nine levels is the usual ladder; otherwise keep the fullest table.
             let rank = |t: &Self| (t.keys.len(), t.thresholds.len() == 9);
             if best.as_ref().map_or(true, |b| rank(&t) > rank(b)) { best = Some(t); }
         }
         best
+    }
+
+    /// FS2340 layout: a descriptor `{N, &thresholds1, 0, N, &thresholds2, 0, 0}`,
+    /// then the remote-control and front-panel rows, then both threshold lists.
+    /// `address` is where `d` is loaded; pointers may use another alias of it.
+    pub fn find_fs2340(d: &[u8], address: u32) -> Option<Self> {
+        let w16 = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+        let w32 = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        let at = |p: u32| (p & 0x0fff_ffff).checked_sub(address & 0x0fff_ffff).map(|o| o as usize);
+        for off in (0..d.len().saturating_sub(28)).step_by(4) {
+            let n = w32(off) as usize;
+            if !(5..=10).contains(&n) || w32(off + 12) as usize != n { continue; }
+            if [8, 20, 24].iter().any(|&o| w32(off + o) != 0) { continue; }
+            let (Some(one), Some(two)) = (at(w32(off + 4)), at(w32(off + 16))) else { continue };
+            if one <= off + 28 || two != one + 2 * n || two + 2 * n > d.len() { continue; }
+            let list = |o: usize| (0..n).map(|i| w16(o + 2 * i)).collect::<Vec<_>>();
+            let (t1, t2) = (list(one), list(two));
+            if [&t1, &t2].iter().any(|t| t[n - 1] > 1023 || t.windows(2).any(|p| p[0] >= p[1])) { continue; }
+            // Panel rows are the last run of rising bit numbers. Code 0xffff
+            // marks a position without a key.
+            let rows: Vec<_> = (off + 28..one.saturating_sub(7)).step_by(8)
+                .map(|o| (w16(o), w16(o + 2), w16(o + 4), w16(o + 6)))
+                .take_while(|r| (100..=10_000).contains(&r.2) && (100..=5_000).contains(&r.3))
+                .collect();
+            let start = rows.windows(2).rposition(|p| p[0].0 >= p[1].0).map_or(0, |i| i + 1);
+            let keys = rows[start..].iter()
+                .filter(|r| (r.0 as usize) < 2 * n && r.1 != 0xffff)
+                .map(|r| Key { ch: 1 + r.0 as usize / n, idx: (r.0 as usize % n) as i32, code: r.1 })
+                .collect();
+            return Some(Self { thresholds: t1, thresholds2: Some(t2), keys });
+        }
+        None
     }
 
     /// The front-panel entries end 16 bytes before the thresholds, in one of
@@ -142,16 +176,23 @@ pub fn load_from_flash(flash: &[u8]) {
     *CURRENT.write().unwrap() = t;
 }
 
+/// Make `table` the current one.
+pub fn set_current(table: KeyTable) { *CURRENT.write().unwrap() = Some(table); }
+
 pub fn current() -> Option<KeyTable> { CURRENT.read().unwrap().clone() }
 
 /// Windows per ladder of the current product.
 pub fn levels() -> usize { CURRENT.read().unwrap().as_ref().map_or(9, |t| t.thresholds.len()) }
 
-/// ADC sample in the middle of ladder window `idx` of the current product.
-pub fn ladder_value(idx: i32) -> u16 {
+/// ADC sample in the middle of window `idx` of ladder `ch` (1 or 2) of the
+/// current product.
+pub fn ladder_value(ch: usize, idx: i32) -> u16 {
     const STD: [u16; 9] = [77, 188, 300, 411, 522, 633, 744, 856, 967];
     let g = CURRENT.read().unwrap();
-    let t: &[u16] = g.as_ref().map_or(&STD, |t| &t.thresholds);
+    let t: &[u16] = g.as_ref().map_or(&STD, |t| match &t.thresholds2 {
+        Some(second) if ch == 2 => second,
+        _ => &t.thresholds,
+    });
     let i = idx.max(0) as usize;
     if i >= t.len() { return 1023; }
     let lo = if i == 0 { 0 } else { t[i - 1] };
@@ -169,6 +210,25 @@ mod tests {
         for _ in 0..2 { w.extend(thr); }
         w.extend([0u16; 24]);
         w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn fs2340_table_has_separate_ladder_calibrations() {
+        let base = 0x3200_1000u32;
+        let rows: [(u16, u16); 5] = [(0x6f, 0x11), (0x3f, 0x10), (0, 2), (1, 0xffff), (6, 0x15)];
+        let one = base + 28 + 8 * rows.len() as u32;
+        let alias = |a: u32| a | 0x8000_0000;
+        let mut d: Vec<u8> = [5, alias(one), 0, 5, alias(one + 10), 0, 0]
+            .iter().flat_map(|x: &u32| x.to_le_bytes()).collect();
+        for (bit, code) in rows {
+            d.extend([bit, code, 1050, 1000].iter().flat_map(|x| x.to_le_bytes()));
+        }
+        d.extend([62u16, 169, 272, 384, 491, 62, 170, 280, 398, 513].iter().flat_map(|x| x.to_le_bytes()));
+        d.extend([0; 8]);
+        let t = KeyTable::find_fs2340(&d, base).unwrap();
+        assert_eq!(t.thresholds, [62, 169, 272, 384, 491]);
+        assert_eq!(t.thresholds2.as_deref(), Some(&[62, 170, 280, 398, 513][..]));
+        assert_eq!(t.keys, [Key { ch: 1, idx: 0, code: 2 }, Key { ch: 2, idx: 1, code: 0x15 }]);
     }
 
     #[test]

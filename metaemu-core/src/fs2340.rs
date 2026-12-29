@@ -7,9 +7,11 @@
 //! real META/MiniM code of the application image.
 
 use crate::cpu::MetaCpu;
+use crate::hw::keytable::{self, KeyTable};
 use crate::memory::{MemRegion, Memory};
+use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::{
-    fs2340_adc::Fs2340Adc, dw_mmc::DwMmc, fs2340_gpio::Fs2340Gpio, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -171,13 +173,16 @@ pub fn load_fs2340_with_flash(
     let gpio = Arc::new(Mutex::new(Fs2340Gpio::new(irq.clone())));
     let mut wlan_host = DwMmc::new_fs2340(irq.clone(), gpio.clone());
     wlan_host.attach_sdio(Sd8782::new_sd8977());
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 10] = [
+    let adc = Arc::new(Mutex::new(Fs2340Adc::new(irq.clone())));
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 12] = [
         Arc::new(Mutex::new(IrqShare(irq.clone()))),
         Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
         Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
         flash_serial,
         aux_serial,
-        Arc::new(Mutex::new(Fs2340Adc::default())),
+        adc.clone(),
+        Arc::new(Mutex::new(Fs2340AdcTrigger::new(adc))),
+        Arc::new(Mutex::new(Fs2340KnobGpio::new())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
         Arc::new(Mutex::new(wlan_host)),
         gpio,
@@ -245,6 +250,19 @@ pub fn load_fs2340_with_flash(
             other => bail!("unsupported FS2340 loader command tag {other}"),
         }
     }
+
+    // The records split the image into small blocks: search the loaded RAM.
+    const APP_RAM: (u32, usize) = (0x3200_0000, 0x0100_0000);
+    let app = memory.get_slice_mut(APP_RAM.0, APP_RAM.1).context("FS2340 application RAM")?;
+    if let Some(table) = KeyTable::find_fs2340(app, APP_RAM.0) {
+        println!("[FS2340] {} panel keys", table.keys.len());
+        keytable::set_current(table);
+    }
+    // The key scanner's configuration names ladder bits 4 and 17 (volume knob)
+    // and GPIO 0x34 and 0x36 (tuning knob).
+    set_encoder(0, PhaseSrc::Ladder(1, 4), PhaseSrc::Ladder(2, 8), false);
+    let [a, b] = KNOB_PINS.map(|(bank, pin)| PhaseSrc::Gpio(bank, pin));
+    set_encoder(1, a, b, false);
 
     let words = startup_words.ok_or_else(|| anyhow!("no type-3 startup record in chain {chain_index}"))?;
     // Record layout (verified against the two startup PCs):

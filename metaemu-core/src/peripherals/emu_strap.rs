@@ -322,9 +322,9 @@ fn enc_phases() -> [(PhaseSrc, bool); 4] {
 pub fn panel_adc(ch: usize) -> Option<u16> {
     if !(1..=2).contains(&ch) { return None; }
     let k = LADDER[ch - 1].load(Ordering::Relaxed);
-    if k >= 0 { return Some(ladder_value(k)); }
+    if k >= 0 { return Some(ladder_value(ch, k)); }
     for (src, on) in enc_phases() {
-        if let (PhaseSrc::Ladder(c, i), true) = (src, on) { if c == ch { return Some(ladder_value(i)); } }
+        if let (PhaseSrc::Ladder(c, i), true) = (src, on) { if c == ch { return Some(ladder_value(ch, i)); } }
     }
     None
 }
