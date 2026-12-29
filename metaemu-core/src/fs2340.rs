@@ -260,9 +260,10 @@ pub fn load_fs2340_with_flash(
     }
     // The key scanner's configuration names GPIO 0x34 and 0x36 (navigate knob)
     // and ladder bits 4 and 17 (volume knob). As on the other radios, encoder 0
-    // navigates and encoder 1 is the volume.
+    // navigates and encoder 1 is the volume: positive steps move up a list
+    // and make it louder.
     let [a, b] = KNOB_PINS.map(|(bank, pin)| PhaseSrc::Gpio(bank, pin));
-    set_encoder(0, a, b, false);
+    set_encoder(0, a, b, true);
     set_encoder(1, PhaseSrc::Ladder(1, 4), PhaseSrc::Ladder(2, 8), false);
 
     let words = startup_words.ok_or_else(|| anyhow!("no type-3 startup record in chain {chain_index}"))?;

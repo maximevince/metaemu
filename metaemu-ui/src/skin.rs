@@ -57,6 +57,20 @@ impl SkinView {
     /// product has no `skin:` section (plain UI).
     pub fn load_from_config(cfg: &HwConfig, path: &std::path::Path) -> anyhow::Result<Option<Self>> {
         let Some(sk) = &cfg.skin else { return Ok(None) };
+        Self::load(sk, path)
+    }
+
+    /// Load a skin that comes without a product config: a YAML file with only
+    /// a `skin:` section, next to its picture in the skin search dirs.
+    pub fn load_standalone(name: &str) -> anyhow::Result<Option<Self>> {
+        #[derive(serde::Deserialize)]
+        struct File { skin: Skin }
+        let Some(path) = find_skin_file(name) else { return Ok(None) };
+        let file: File = serde_yaml_ng::from_str(&std::fs::read_to_string(&path)?)?;
+        Self::load(&file.skin, &path)
+    }
+
+    fn load(sk: &Skin, path: &std::path::Path) -> anyhow::Result<Option<Self>> {
         if sk.source_file.is_empty() {
             return Ok(None);
         }

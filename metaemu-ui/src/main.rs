@@ -234,6 +234,15 @@ impl EmulatorApp {
         Self::new_internal_skin(cpu, scale, Some(skin))
     }
 
+    /// Boot an extracted FS2340 application image (320x240 colour panel).
+    pub fn new_fs2340(modules: &std::path::Path, update: Option<&std::path::Path>, scale: u32, skin: Option<SkinView>) -> anyhow::Result<Self> {
+        println!("metaemu-ui: FS2340 mode");
+        let (w, h) = metaemu_core::fs2340::PANEL_SIZE;
+        std::env::set_var("METAEMU_TFT", format!("{w}x{h}"));
+        let cpu = metaemu_core::fs2340::load_fs2340_with_flash(modules, 0, 2, update, None)?;
+        Self::new_internal_skin(cpu, scale, skin)
+    }
+
     fn new_internal(cpu: MetaCpu, scale: u32) -> anyhow::Result<Self> {
         Self::new_internal_skin(cpu, scale, None)
     }
@@ -413,7 +422,14 @@ impl EmulatorApp {
                 cpu.memory.get_peripheral(metaemu_core::peripherals::tft_gpio::TFT_PANEL_BASE)
                     .and_then(|p| p.lock().unwrap().framebuffer_copy())
             });
-            if let (Some((w, h)), Some(fb)) = (self.tft, tft_panel.as_ref()) {
+            if cpu.memory.fs2340 {
+                if let Some(rgb) = metaemu_core::fs2340::panel_rgb(cpu) {
+                    for (out, c) in self.tft_rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                        out[..3].copy_from_slice(c);
+                        out[3] = 255;
+                    }
+                }
+            } else if let (Some((w, h)), Some(fb)) = (self.tft, tft_panel.as_ref()) {
                 for (i, c) in fb.chunks_exact(2).enumerate().take((w * h) as usize) {
                     let v = u16::from_le_bytes([c[0], c[1]]) as u32;
                     let o = i * 4;
@@ -1125,6 +1141,8 @@ fn main() -> anyhow::Result<()> {
     let mut hw_path: Option<PathBuf> = None;
     let mut autodetect_hw = false;
     let mut product_id: Option<String> = None;
+    let mut fs2340_modules: Option<PathBuf> = None;
+    let mut fs2340_update: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -1136,6 +1154,10 @@ fn main() -> anyhow::Result<()> {
             autodetect_hw = true;
         } else if a == "--id" {
             product_id = it.next().cloned();
+        } else if a == "--fs2340" {
+            match it.next() { Some(d) => fs2340_modules = Some(PathBuf::from(d)), None => anyhow::bail!("--fs2340 needs a directory path") }
+        } else if a == "--update-image" {
+            match it.next() { Some(f) => fs2340_update = Some(PathBuf::from(f)), None => anyhow::bail!("--update-image needs a .isu.bin file") }
         } else if a == "--no-skin" {
             no_skin = true;
         } else if a == "--help" || a == "-h" {
@@ -1187,6 +1209,17 @@ fn main() -> anyhow::Result<()> {
         } else {
             positional.push(a.clone());
         }
+    }
+    if let Some(modules) = &fs2340_modules {
+        let skin = if no_skin { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
+        let mut app = EmulatorApp::new_fs2340(modules, fs2340_update.as_deref(), 4, skin)?;
+        app.keys.path = app.skin.as_ref().map(|s| s.path.clone());
+        app.canvas.window_mut().set_title(&window_title(Some("Kenwood CR-ST100S")))?;
+        app.image_name = modules.display().to_string();
+        let res = app.run();
+        app.emu.quit.store(true, Ordering::Release);
+        if let Some(h) = app.emu_thread.take() { let _ = h.join(); }
+        return res;
     }
     // config/metaemu.yaml defaults (command-line flags take precedence):
     // usb.enable/dir -> USB mass storage, wifi.enable / eth.enable -> network,
@@ -1607,6 +1640,10 @@ USAGE
                 A positional path ending in .isu.bin is treated the same way.
   scale         OLED zoom factor (default 4)
   No path: the single flash dump in ./dump or ../dump, if there is exactly one.
+
+  --fs2340 <dir>  FS2340 (Venice X) application modules made by
+                extract_fs2340_modules.py; add --update-image <file.isu.bin>
+                for the SPI flash contents.
 
 OPTIONS
   --hw <file>   hardware description YAML (default: config/<id>.yaml, the id taken
