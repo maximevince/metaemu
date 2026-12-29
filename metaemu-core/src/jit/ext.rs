@@ -7,6 +7,8 @@
 //! fuzzer in `cpu/jit_test.rs` checks them against it state by state.
 
 use super::{dst_reg, pair_unit, plain_reg, reg_b, sext16, short_unit, swap_reg, Op, Src, U_RD};
+#[cfg(feature = "jit")]
+use super::Ins;
 use crate::cpu::{U_CT, U_D0, U_D1, U_TR};
 use crate::isa::{Enc, InsnType, Template};
 
@@ -260,7 +262,7 @@ mod emit {
     use crate::jit::native::{ct_off, reg_off};
     use cranelift_codegen::ir::condcodes::IntCC;
     use cranelift_codegen::ir::{types, Block, FuncRef, InstBuilder, MemFlagsData, StackSlot, Value};
-    use cranelift_frontend::FunctionBuilder;
+    use cranelift_frontend::{FunctionBuilder, Variable};
     use std::mem::{offset_of, size_of};
 
     type B<'a> = FunctionBuilder<'a>;
@@ -269,14 +271,36 @@ mod emit {
     pub struct Env {
         pub regs: Value, pub cpu: Value, pub ptr: types::Type, pub fl: MemFlagsData, pub slot: StackSlot,
         pub ld: FuncRef, pub st: FuncRef, pub range: FuncRef, pub sync: FuncRef,
+        pub fs2340: bool,
+        /// FS2340: registers of thread 0 (its shared ones), page table of
+        /// guest RAM (`MetaCpu::jit_page_tab`), instructions of finished passes.
+        pub gregs: Value, pub tab: Value, pub tot: Option<Variable>,
     }
 
     fn i32c(b: &mut B, v: u32) -> Value { b.ins().iconst(types::I32, v as i32 as i64) }
     fn d(u: bool) -> u32 { if u { U_D1 } else { U_D0 } }
 
     impl Env {
-        fn r(&self, b: &mut B, u: u32, n: u32) -> Value { b.ins().load(types::I32, self.fl, self.regs, reg_off(u, n)) }
-        fn w(&self, b: &mut B, u: u32, n: u32, v: Value) { b.ins().store(self.fl, v, self.regs, reg_off(u, n)); }
+        /// Register file holding (`u`, `n`): see `MetaCpu::fs2340_global_register`.
+        pub fn rb(&self, u: u32, n: u32) -> Value {
+            let n = n & 31; // register lists wrap
+            let shared = match u { U_D0 | U_D1 => n >= 16, U_A0 | U_A1 => (8..16).contains(&n), _ => false };
+            if self.fs2340 && shared { self.gregs } else { self.regs }
+        }
+        /// Instructions executed after `k` of the current pass (I64).
+        pub fn count(&self, b: &mut B, k: u32) -> Value {
+            match self.tot { Some(v) => { let t = b.use_var(v); b.ins().iadd_imm(t, k as i64) } None => b.ins().iconst(types::I64, k as i64) }
+        }
+        /// Return value of the trace after `k` instructions of this pass.
+        pub fn leave(&self, b: &mut B, k: u32, taken: bool, pc: Value) -> Value {
+            let p = b.ins().uextend(types::I64, pc);
+            let c = self.count(b, k);
+            let c = b.ins().ishl_imm(c, 32);
+            let r = b.ins().bor(p, c);
+            if taken && self.fs2340 { b.ins().bor_imm(r, i64::MIN) } else { r }
+        }
+        fn r(&self, b: &mut B, u: u32, n: u32) -> Value { b.ins().load(types::I32, self.fl, self.rb(u, n), reg_off(u, n)) }
+        fn w(&self, b: &mut B, u: u32, n: u32, v: Value) { b.ins().store(self.fl, v, self.rb(u, n), reg_off(u, n)); }
         fn ct(&self, b: &mut B, n: usize) -> Value { b.ins().load(types::I32, self.fl, self.regs, ct_off(n)) }
         fn src(&self, b: &mut B, s: Src) -> Value {
             match s { Src::Zero => i32c(b, 0), Src::Imm(v) => i32c(b, v), Src::Reg(u, n) => self.r(b, u, n), Src::RdPop => self.pop(b).0 }
@@ -318,7 +342,8 @@ mod emit {
                 b.ins().store(self.fl, nv, self.regs, Self::dreg_off(u, ptr_i));
             }
             let ad = b.ins().ishl_imm(a, 2);
-            let ad = b.ins().band_imm(ad, 0xFFFC);
+            // FS2340: banks A and B are separate 32 KB halves.
+            let ad = if self.fs2340 { let t = b.ins().band_imm(ad, 0x7FFC); b.ins().bor_imm(t, (bk << 15) as i64) } else { b.ins().band_imm(ad, 0xFFFC) };
             let ad = b.ins().uextend(self.ptr, ad);
             let bp = b.ins().load(self.ptr, self.fl, self.regs, offset_of!(RegisterFile, dsp_ram) as i32);
             let bp = b.ins().iadd_imm(bp, 0x1_0000 * u as i64);
@@ -393,6 +418,21 @@ mod emit {
         pub fn pop(&self, b: &mut B) -> (Value, Value) { let r = self.peek(b); self.drop_n(b, 1); r }
         /// (`addr`..+`len` lies in one of the RAM windows, host address).
         pub fn window(&self, b: &mut B, addr: Value, len: u32) -> (Value, Value) {
+            if self.fs2340 {
+                // One table entry per page: host minus guest address, 0 = not RAM.
+                let a = b.ins().uextend(self.ptr, addr);
+                let pg = b.ins().ushr_imm(a, 12);
+                let pg = b.ins().ishl_imm(pg, 3);
+                let e = b.ins().iadd(self.tab, pg);
+                let bias = b.ins().load(self.ptr, self.fl, e, 0);
+                let mut ok = b.ins().icmp_imm(IntCC::NotEqual, bias, 0);
+                if len > 4 {
+                    let o = b.ins().band_imm(addr, 0xfff);
+                    let one = b.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, o, 0x1000 - len as i64);
+                    ok = b.ins().band(ok, one);
+                }
+                return (ok, b.ins().iadd(bias, a));
+            }
             // DDR alias, as Memory's `xl`.
             use crate::memory::{DDR_ALIAS_BASE, DDR_ALIAS_SIZE, DDR_BASE};
             let ar = b.ins().iadd_imm(addr, (DDR_ALIAS_BASE as i64).wrapping_neg());
@@ -483,10 +523,18 @@ mod emit {
         /// `Memory::bump_code` of the page of `addr` (DDR alias resolved).
         pub fn touch(&self, b: &mut B, addr: Value) {
             use crate::memory::{DDR_ALIAS_BASE, DDR_ALIAS_SIZE, DDR_BASE};
-            let ar = b.ins().iadd_imm(addr, (DDR_ALIAS_BASE as i64).wrapping_neg());
-            let al = b.ins().icmp_imm(IntCC::UnsignedLessThan, ar, DDR_ALIAS_SIZE as i64);
-            let ad = b.ins().iadd_imm(ar, DDR_BASE as i32 as i64);
-            let addr = b.ins().select(al, ad, addr);
+            let addr = if self.fs2340 {
+                // 0xb... is another view of 0x3... .
+                let top = b.ins().ushr_imm(addr, 28);
+                let al = b.ins().icmp_imm(IntCC::Equal, top, 0xb);
+                let ad = b.ins().band_imm(addr, 0x7fff_ffff);
+                b.ins().select(al, ad, addr)
+            } else {
+                let ar = b.ins().iadd_imm(addr, (DDR_ALIAS_BASE as i64).wrapping_neg());
+                let al = b.ins().icmp_imm(IntCC::UnsignedLessThan, ar, DDR_ALIAS_SIZE as i64);
+                let ad = b.ins().iadd_imm(ar, DDR_BASE as i32 as i64);
+                b.ins().select(al, ad, addr)
+            };
             let pg = b.ins().ushr_imm(addr, 12);
             let pg = b.ins().uextend(self.ptr, pg);
             let pg = b.ins().ishl_imm(pg, 2);
@@ -561,7 +609,8 @@ mod emit {
             let f = b.ins().band_imm(f, 1);
             let p = b.ins().ishl(p, f);
             let m = b.ins().band_imm(tm, 3);
-            let hi = b.ins().icmp_imm(IntCC::Equal, m, 2);
+            // Modes that keep the high word, as `MetaCpu::dsp_high_word`.
+            let hi = b.ins().icmp_imm(if self.fs2340 { IntCC::UnsignedGreaterThanOrEqual } else { IntCC::Equal }, m, 2);
             let ph = b.ins().sshr_imm(p, 32);
             b.ins().select(hi, ph, p)
         }
@@ -615,9 +664,17 @@ mod emit {
     /// Block reached when op `k` could not run natively (not plain RAM). The
     /// first op of a trace entered right after the step prologue is executed
     /// here by the interpreter helper; otherwise the trace exits before it.
-    pub fn bail_block(b: &mut B, e: &Env, blk: Block, k: u32, at: u32, w: u32, tp: usize) {
+    pub fn bail_block(b: &mut B, e: &Env, blk: Block, k: u32, ins: &Ins) {
+        let Ins { at, w, tp, .. } = *ins;
         b.set_cold_block(blk);
         b.switch_to_block(blk);
+        if e.fs2340 {
+            // The run loop interprets it.
+            let pc = i32c(b, at);
+            let r = e.leave(b, k, false, pc);
+            b.ins().return_(&[r]);
+            return;
+        }
         let atv = b.ins().iconst(types::I64, (k as i64) << 32 | at as i64);
         if k != 0 { b.ins().return_(&[atv]); return; }
         let wv = i32c(b, w);

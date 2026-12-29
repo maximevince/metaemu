@@ -748,6 +748,8 @@ fn run_machine(
 
     if let Some(server) = gdb.as_mut() { server.finish(); }
     status_end();
+    let (native, runs, traces, checks) = cpu.fs2340_jit_stats();
+    println!("[JIT] {native} instructions native in {runs} runs, {traces} traces compiled, {checks} code checks");
     println!("\n\nFinal state (after {} instructions):", executed);
     print_regs(&cpu);
     println!("Cycles: {}", cpu.cycle_count);

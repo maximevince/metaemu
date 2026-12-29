@@ -652,6 +652,30 @@ impl Memory {
     /// A 32-bit RAM write has no side effect besides the data and `code_gen`.
     pub fn plain_writes(&self) -> bool { self.led_watches.is_empty() }
 
+    /// `len` bytes of plain RAM at `addr`.
+    pub fn plain_bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        let addr = self.translate_address(addr);
+        let (b, _, data) = &self.ram_regions[self.ram_find(addr)?];
+        let o = (addr - b) as usize;
+        data.get(o..o + len)
+    }
+
+    /// Per 4 KiB page of the CPU's view, 0x80000000 up: host minus guest
+    /// address, or 0 when the page is not RAM as a whole. Valid until the
+    /// memory map changes (`code_epoch`).
+    pub fn fill_page_table(&mut self, tab: &mut Vec<usize>) {
+        tab.clear();
+        tab.resize(1 << 20, 0);
+        for page in 0x8_0000u32..0x10_0000 {
+            let guest = page << 12;
+            let a = self.translate_address(guest);
+            let Some(i) = self.ram_regions.iter().position(|&(b, sz, _)| a.wrapping_sub(b) < sz) else { continue };
+            let (b, _, data) = &mut self.ram_regions[i];
+            let o = (a - *b) as usize;
+            if o + 0x1000 <= data.len() { tab[page as usize] = (data[o..].as_mut_ptr() as usize).wrapping_sub(guest as usize); }
+        }
+    }
+
     /// Index of the ram_regions entry containing `addr` (hint first).
     #[inline]
     /// Largest plain-RAM region as (base, size, host pointer) for JIT loads.

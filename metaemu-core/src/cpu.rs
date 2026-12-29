@@ -38,11 +38,16 @@ mod hle;
 mod cdmcu;
 #[path = "debugger.rs"]
 pub mod debugger;
+#[cfg(feature = "jit")]
+#[path = "fs2340_jit.rs"]
+mod fs2340_jit;
 #[cfg(all(test, feature = "jit"))]
 #[path = "jit_test.rs"]
 mod jit_test;
 
 pub const NUM_HW_THREADS: usize = 4;
+/// METAEMU_KEYS_US events already applied.
+static KEYS_US_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 
 /// METAEMU_CYC_STATS=1: core cycles charged per encoding (interpreted path)
@@ -721,6 +726,8 @@ pub struct MetaCpu {
     /// Known ends of TXL hardware loops: traces are always cut there.
     jit_loop_ends: HashSet<u32>,
     jit_err: Option<String>,
+    /// `jit_err` is an instruction the emulator does not implement.
+    jit_stopped: bool,
     jit_pending_err: Option<String>,
     /// Instruction words of each compiled trace (revalidation after a page
     /// write: same words = still valid, no recompile).
@@ -743,6 +750,12 @@ pub struct MetaCpu {
     pub(crate) jit_ram_len3: u32,
     pub(crate) jit_ram_ptr3: usize,
     jit_ram_epoch: u32,
+    /// FS2340 traces, and what their code reads from here: the registers of
+    /// thread 0 and the page table of guest RAM.
+    #[cfg(feature = "jit")]
+    f2: fs2340_jit::Fs2340Jit,
+    pub(crate) jit_gregs: usize,
+    pub(crate) jit_page_tab: usize,
     /// Core cycles charged per hardware thread (per-thread load).
     pub thread_cycles: [u64; NUM_HW_THREADS],
     jit_chain_stop: bool,
@@ -890,7 +903,7 @@ extern "C" fn jit_exec(cpu: *mut MetaCpu, w: u32, pc: u32, tp: *const Template) 
     match res {
         Ok(Flow::Next) => 1,
         Ok(Flow::Jump(t)) => { cpu.jit_redirect = Some(t); 2 }
-        Ok(Flow::Stop(e)) => { cpu.jit_err = Some(e); 0 }
+        Ok(Flow::Stop(e)) => { cpu.jit_err = Some(e); cpu.jit_stopped = true; 0 }
         Err(e) => { cpu.jit_err = Some(e.to_string()); 0 }
     }
 }
@@ -1123,6 +1136,10 @@ impl MetaCpu {
             jit_stats: (0, 0, 0, 0),
             jit_ram_base: 0, jit_ram_len: 0, jit_ram_ptr: 0, jit_ram_base2: 0, jit_ram_len2: 0, jit_ram_ptr2: 0, jit_ram_base3: 0, jit_ram_len3: 0, jit_ram_ptr3: 0, jit_ram_epoch: u32::MAX,
             thread_cycles: [0; NUM_HW_THREADS],
+            #[cfg(feature = "jit")]
+            f2: Default::default(),
+            jit_gregs: 0,
+            jit_page_tab: 0,
             jit_chain_stop: false,
             jit_chain_links: 0,
             jit_native: std::env::var_os("METAEMU_NO_JIT_NATIVE").is_none(),
@@ -1139,6 +1156,7 @@ impl MetaCpu {
             jit_stamp: 1,
             jit_loop_ends: HashSet::new(),
             jit_err: None,
+            jit_stopped: false,
             jit_pending_err: None,
             jit_words: vec![Vec::new(); JIT_SLOTS],
             jit_hot_min: std::env::var("METAEMU_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
@@ -1349,11 +1367,16 @@ impl MetaCpu {
         Ok(line)
     }
 
-    /// Block runner for FS2340: like `fast_run` without native code. A block
+    /// Block runner for FS2340: like `fast_run`, with the native code of
+    /// `fs2340_jit`. A block
     /// ends on a multiple of 64 instructions, so a run stops at the same
     /// instruction with or without it.
     fn fs2340_run(&mut self) -> Result<StopReason> {
+        if env_on!("METAEMU_DIGEST") && self.instruction_count & 63 == 0 { self.digest(); }
         let mut first = true;
+        #[cfg(feature = "jit")]
+        let native = self.jit_native && self.profile.is_none() && !self.dbg.watching
+            && !env_on!("METAEMU_CPI") && !env_on!("METAEMU_INSNS_PER_US") && !env_on!("METAEMU_WATCH_READ");
         loop {
             if !first {
                 if self.instruction_count & 63 == 0 || crate::peripherals::soft_reset_pending() { return Ok(StopReason::None); }
@@ -1376,35 +1399,82 @@ impl MetaCpu {
             if self.instruction_count % 4096 == 0 && !self.itc_pending.is_empty() { self.itc_retry_pending()?; }
             if !self.itc_deferred.is_empty() && self.instruction_count % 64 == 0 { self.itc_flush_deferred()?; }
             if self.instruction_count % 2048 == 0 { self.cdmcu_poll()?; }
-            if self.trace_enabled { self.trace.push((t as u8, pc, line.insn)); }
             self.idle_skip();
-            let flow = self.exec(line.insn, pc, tp)?;
-            let taken = matches!(flow, Flow::Jump(_));
-            self.pending_cycles = self.insn_cycles(tp, line.insn, taken);
-            match flow {
-                Flow::Next => {
-                    let r = &mut self.threads[t].regs;
-                    let mut np = pc.wrapping_add(line.width);
-                    if r.ct[8] != 0 && pc == r.ct[9] && r.ct[10] != 0 {
-                        r.ct[10] -= 1;
-                        np = r.ct[8];
-                    } else if r.ct[5] != 0 && pc == r.ct[6] && r.ct[7] != 0 {
-                        r.ct[7] -= 1;
-                        np = r.ct[5];
-                    }
-                    r.pc = np;
-                }
-                Flow::Jump(a) => self.threads[t].regs.pc = a,
-                Flow::Stop(what) => {
-                    self.last_fault = Some(Fault { pc, insn: line.insn, what: format!("{} ({})", what, tp.name) });
-                    self.stop_reason = StopReason::InvalidInstruction(line.insn);
-                    return Ok(self.stop_reason);
+            #[cfg(feature = "jit")]
+            if native {
+                match self.f2_native(t)? {
+                    Some(StopReason::None) => continue,
+                    Some(stop) => return Ok(stop),
+                    None => {}
                 }
             }
-            self.instruction_count += 1;
-            self.cycle_count += self.pending_cycles as u64;
-            self.thread_cycles[self.active_thread as usize & 3] += self.pending_cycles as u64;
+            if self.trace_enabled { self.trace.push((t as u8, pc, line.insn)); }
+            let r = self.fs2340_exec(t, pc, &line, tp)?;
+            if r != StopReason::None { return Ok(r); }
         }
+    }
+
+    /// Execute the instruction `line` at `pc` of thread `t` and count it.
+    #[inline]
+    fn fs2340_exec(&mut self, t: usize, pc: u32, line: &Fs2340Line, tp: &'static Template) -> Result<StopReason> {
+        let flow = self.exec(line.insn, pc, tp)?;
+        let taken = matches!(flow, Flow::Jump(_));
+        self.pending_cycles = self.insn_cycles(tp, line.insn, taken);
+        match flow {
+            Flow::Next => {
+                let r = &mut self.threads[t].regs;
+                let mut np = pc.wrapping_add(line.width);
+                if r.ct[8] != 0 && pc == r.ct[9] && r.ct[10] != 0 {
+                    r.ct[10] -= 1;
+                    np = r.ct[8];
+                } else if r.ct[5] != 0 && pc == r.ct[6] && r.ct[7] != 0 {
+                    r.ct[7] -= 1;
+                    np = r.ct[5];
+                }
+                r.pc = np;
+            }
+            Flow::Jump(a) => self.threads[t].regs.pc = a,
+            Flow::Stop(what) => {
+                self.last_fault = Some(Fault { pc, insn: line.insn, what: format!("{} ({})", what, tp.name) });
+                self.stop_reason = StopReason::InvalidInstruction(line.insn);
+                return Ok(self.stop_reason);
+            }
+        }
+        self.instruction_count += 1;
+        self.cycle_count += self.pending_cycles as u64;
+        self.thread_cycles[self.active_thread as usize & 3] += self.pending_cycles as u64;
+        Ok(StopReason::None)
+    }
+
+    /// METAEMU_DIGEST=from:to:every (instructions, `every` a multiple of 64):
+    /// print a hash of the registers, to find where two runs part. A fourth
+    /// field `r` prints the registers themselves.
+    fn digest(&self) {
+        use std::hash::{Hash, Hasher};
+        static CFG: std::sync::OnceLock<(u64, u64, u64, bool)> = std::sync::OnceLock::new();
+        let &(from, to, every, regs) = CFG.get_or_init(|| {
+            let v = std::env::var("METAEMU_DIGEST").unwrap_or_default();
+            let n = |i: usize, d: u64| v.split(':').nth(i).and_then(|x| x.parse().ok()).unwrap_or(d);
+            (n(0, 0), n(1, u64::MAX), n(2, 1 << 20), v.ends_with(":r"))
+        });
+        let ic = self.instruction_count;
+        if ic < from || ic > to || ic % every.max(64) != 0 { return; }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &self.threads {
+            let r = &t.regs;
+            (r.d0, r.d1, r.a0, r.a1, r.ct, r.tr, r.pc, r.pcx, r.istat, r.waiting).hash(&mut h);
+            (r.acc, r.dsp_ram_regs, r.tmpl, r.tdef_w, r.kicks, r.kicks_i, &r.dsp_ram[..]).hash(&mut h);
+        }
+        let mut line = format!("[DIGEST] {ic} {:016x} T{} pc={:08x} cyc={} us={} slice={}", h.finish(), self.active_thread,
+            self.threads[self.active_thread as usize].regs.pc, self.cycle_count, self.emulated_us(), self.slice_left);
+        if regs {
+            for (i, t) in self.threads.iter().enumerate().filter(|(_, t)| t.running) {
+                let r = &t.regs;
+                line += &format!("\n  T{i} pc={:08x} {:08x} i{} d0={:08x?} d1={:08x?} a0={:08x?} a1={:08x?} ct={:08x?} tr={:08x?} acc={:x?} dr={:x?}",
+                    r.pc, r.pcx, r.istat as u8, r.d0, r.d1, r.a0, r.a1, r.ct, r.tr, r.acc, r.dsp_ram_regs);
+            }
+        }
+        eprintln!("{line}");
     }
 
     /// Format one FS2340 instruction as `pc word name args`; also return its PC width.
@@ -1868,6 +1938,20 @@ impl MetaCpu {
         crate::peripherals::scan_encoder_block(&ram);
     }
 
+    /// METAEMU_KEYS_US schedule, by time.
+    fn keys_us() -> &'static [(u64, usize, i32)] {
+        static KS: std::sync::OnceLock<Vec<(u64, usize, i32)>> = std::sync::OnceLock::new();
+        KS.get_or_init(|| std::env::var("METAEMU_KEYS_US").ok().map(|v| v.split(',').filter_map(|e| {
+            let p: Vec<&str> = e.split(':').collect();
+            Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?, p.get(2)?.parse().ok()?))
+        }).collect::<Vec<_>>()).map(|mut v| { v.sort_by_key(|e: &(u64, usize, i32)| e.0); v }).unwrap_or_default())
+    }
+    /// Emulated time of the next METAEMU_KEYS_US event.
+    #[cfg(feature = "jit")]
+    fn next_key_us(&self) -> u64 {
+        Self::keys_us().get(KEYS_US_DONE.load(std::sync::atomic::Ordering::Relaxed)).map_or(u64::MAX, |k| k.0)
+    }
+
     /// Per-instruction bookkeeping before fetch: soft reset, bus masters,
     /// deferred DMA, scheduler, external IRQs, timers, triggers.
     fn step_prologue(&mut self) {
@@ -1927,13 +2011,8 @@ impl MetaCpu {
         // (µs) instead of an instruction count, so the schedule survives any
         // change of instruction counts (JIT, HLE on/off) and needs no JIT gate.
         if self.keys_on && env_on!("METAEMU_KEYS_US") {
-            static KS: std::sync::OnceLock<Vec<(u64, usize, i32)>> = std::sync::OnceLock::new();
-            let ks = KS.get_or_init(|| std::env::var("METAEMU_KEYS_US").ok().map(|v| v.split(',').filter_map(|e| {
-                let p: Vec<&str> = e.split(':').collect();
-                Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?, p.get(2)?.parse().ok()?))
-            }).collect::<Vec<_>>()).map(|mut v| { v.sort_by_key(|e: &(u64, usize, i32)| e.0); v }).unwrap_or_default());
-            static KI: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let mut ki = KI.load(std::sync::atomic::Ordering::Relaxed);
+            let ks = Self::keys_us();
+            let mut ki = KEYS_US_DONE.load(std::sync::atomic::Ordering::Relaxed);
             if ki < ks.len() {
                 let now = self.emulated_us();
                 while ki < ks.len() && ks[ki].0 <= now {
@@ -1944,7 +2023,7 @@ impl MetaCpu {
                     eprintln!("[KEYS] t={} us (insn {}) ADC ch{} = {}", n, self.instruction_count, ch, v);
                     ki += 1;
                 }
-                KI.store(ki, std::sync::atomic::Ordering::Relaxed);
+                KEYS_US_DONE.store(ki, std::sync::atomic::Ordering::Relaxed);
             }
         } else if self.keys_on {
             static KS: std::sync::OnceLock<Vec<(u64, usize, i32)>> = std::sync::OnceLock::new();
@@ -2528,7 +2607,7 @@ impl MetaCpu {
                 }
             };
             prefix[ops.len()] = cap(cycles);
-            ops.push(Ins { op, cc, w, tp: tpa });
+            ops.push(Ins { op, cc, w, tp: tpa, at: a, len: 4 });
             taken[ops.len()] = cap(cycles + self.insn_cycles(tp, w, true));
             // Calls, register jumps and SWAP with the PC always redirect
             // (unless conditional: then a side exit); loop-register writes end
@@ -2557,8 +2636,8 @@ impl MetaCpu {
         if ops.len() < 33 { prefix[ops.len()] = cap(cycles); }
         #[cfg(feature = "jit")]
         {
-            if self.jit_comp.is_none() { self.jit_comp = crate::jit::Compiler::new(jit_ld as *const u8, jit_st as *const u8, jit_range as *const u8, jit_exec as *const u8, jit_sync as *const u8, jit_cmem as *const u8, jit_trace_lookup as *const u8); }
-            let f = self.jit_comp.as_mut()?.compile(pc, &ops)?;
+            if self.jit_comp.is_none() { self.jit_comp = crate::jit::Compiler::new(jit_ld as *const u8, jit_st as *const u8, jit_range as *const u8, jit_exec as *const u8, jit_sync as *const u8, jit_cmem as *const u8, jit_trace_lookup as *const u8, false); }
+            let f = self.jit_comp.as_mut()?.compile(pc, &ops, Default::default())?;
             self.jit_stats.2 += 1;
             return Some(crate::jit::Trace { pc, n: ops.len() as u32, cycles, cycles_t, prefix, taken, gen, epoch, sync, link: std::cell::Cell::new((1, 0, 0)), f });
         }
@@ -3250,16 +3329,8 @@ impl MetaCpu {
             }
         }
     }
-    /// When every running thread is blocked waiting for a trigger, jump the
-    /// timebase forward to the next timer expiry instead of spinning.
-    fn idle_skip(&mut self) {
-        if env_on!("METAEMU_NO_IDLE_SKIP") { return; }
-        // Fast exit: the active thread runs and is not in a blocking read, so
-        // not every thread is blocked (same result as the full check below).
-        {
-            let a = &self.threads[self.active_thread as usize];
-            if a.running && !a.regs.waiting && !env_on!("METAEMU_TRACE_IDLE") { return; }
-        }
+    /// Every running thread waits for a trigger that is not pending.
+    fn all_blocked(&self) -> bool {
         // A thread is blockable when nothing is pending and unmasked AND it is
         // either (a) in the explicit blocking TXSTAT/TXSTATI read (r.waiting),
         // or (b) spinning in kernel/ROM code (pc >= 0x8000_0000) — the MEOS
@@ -3268,7 +3339,7 @@ impl MetaCpu {
         // as idle lets the timebase jump to the next timer expiry so the kernel
         // scheduler runs the ready task (Strada 1: model the trigger, let the
         // firmware's own scheduler dispatch).
-        let all_blocked = self.threads.iter().filter(|t| t.running).all(|t| {
+        self.threads.iter().filter(|t| t.running).all(|t| {
             let r = &t.regs;
             // Pending = what would release the thread's blocking read: a
             // TXSTATI wait ignores background (TXSTAT) triggers such as a
@@ -3279,7 +3350,19 @@ impl MetaCpu {
             // "pc >= 0x80000000 = spinning in ROM" heuristic skipped time
             // while ROM API calls ran inside ISRs, refiring the tick forever.)
             !pending && r.waiting
-        });
+        })
+    }
+    /// When every running thread is blocked waiting for a trigger, jump the
+    /// timebase forward to the next timer expiry instead of spinning.
+    fn idle_skip(&mut self) {
+        if env_on!("METAEMU_NO_IDLE_SKIP") { return; }
+        // Fast exit: the active thread runs and is not in a blocking read, so
+        // not every thread is blocked (same result as the full check below).
+        {
+            let a = &self.threads[self.active_thread as usize];
+            if a.running && !a.regs.waiting && !env_on!("METAEMU_TRACE_IDLE") { return; }
+        }
+        let all_blocked = self.all_blocked();
         if env_on!("METAEMU_TRACE_IDLE") {
             static C: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
             let mut c = C.lock().unwrap();

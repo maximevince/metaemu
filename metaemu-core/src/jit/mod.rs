@@ -21,7 +21,21 @@ pub use ext::Xop;
 /// One instruction of a trace. `cc` != 0: executed only when the condition
 /// holds (wrapped around `op`; ops with their own `cc` field keep it at 0 here).
 #[derive(Clone, Copy, Debug)]
-pub struct Ins { pub op: Op, pub cc: u32, pub w: u32, pub tp: usize }
+pub struct Ins {
+    pub op: Op, pub cc: u32, pub w: u32, pub tp: usize,
+    /// Address and PC step (FS2340 MiniM: 4 or 8, else always 4).
+    pub at: u32, pub len: u32,
+}
+
+/// How the FS2340 driver (`cpu/fs2340_jit`) wants a trace compiled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shape {
+    /// Start at any instruction and stop before any once the budget is used
+    /// up. Else: from the first, with a budget for one whole pass.
+    pub any: bool,
+    /// Hardware loop (1 = TXL1, 2 = TXL2) whose body is exactly this trace.
+    pub hw_loop: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Src {
@@ -364,6 +378,8 @@ pub fn decode(w: u32, pc: u32, tp: &Template) -> Option<Op> {
 mod native {
     use super::*;
     use super::ext::{bail_block, emit, Env};
+    use crate::cpu::MetaCpu;
+    use std::mem::offset_of;
     use cranelift_codegen::ir::condcodes::IntCC;
     use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder, MemFlagsData, Value};
     use cranelift_codegen::settings::{self, Configurable};
@@ -391,17 +407,22 @@ mod native {
     }
     pub(super) fn ct_off(n: usize) -> i32 { (std::mem::offset_of!(RegisterFile, ct) + 4 * n) as i32 }
 
-    pub struct Compiler { module: JITModule, ctx: cranelift_codegen::Context, fctx: FunctionBuilderContext, n: u64 }
+    /// Code space of one FS2340 compiler; when full, a new one takes over.
+    const CODE_ARENA: usize = 64 << 20;
+
+    pub struct Compiler { module: JITModule, ctx: cranelift_codegen::Context, fctx: FunctionBuilderContext, n: u64, fs2340: bool }
 
     impl Compiler {
         /// `ld`/`st`: the memory helpers (see `MetaCpu::jit_ld/jit_st`).
         /// `lookup`: `jit_trace_lookup(cpu, pc) -> *const u8` for trace linking.
-        pub fn new(ld: *const u8, st: *const u8, range: *const u8, ex: *const u8, sync: *const u8, cmem: *const u8, lookup: *const u8) -> Option<Self> {
+        pub fn new(ld: *const u8, st: *const u8, range: *const u8, ex: *const u8, sync: *const u8, cmem: *const u8, lookup: *const u8, fs2340: bool) -> Option<Self> {
             let mut fb = settings::builder();
             fb.set("opt_level", "speed").ok()?;
             fb.set("enable_verifier", if std::env::var_os("METAEMU_JIT_VERIFY").is_some() { "true" } else { "false" }).ok()?;
             let isa = cranelift_native::builder().ok()?.finish(settings::Flags::new(fb)).ok()?;
             let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+            // Traces compiled in batches lie next to each other.
+            if fs2340 { jb.memory_provider(Box::new(cranelift_jit::ArenaMemoryProvider::new_with_size(CODE_ARENA).ok()?)); }
             jb.symbol("jit_ld", ld);
             jb.symbol("jit_st", st);
             jb.symbol("jit_range", range);
@@ -411,11 +432,37 @@ mod native {
             jb.symbol("jit_trace_lookup", lookup);
             let module = JITModule::new(jb);
             let ctx = module.make_context();
-            Some(Self { module, ctx, fctx: FunctionBuilderContext::new(), n: 0 })
+            Some(Self { module, ctx, fctx: FunctionBuilderContext::new(), n: 0, fs2340 })
         }
 
-        /// Compile ops starting at `pc` (one per word); returns the function.
-        pub fn compile(&mut self, pc: u32, ops: &[Ins]) -> Option<TraceFn> {
+        /// Compile ops starting at `pc`; returns the function. FS2340 traces
+        /// take the instruction budget as third argument (`any`: first
+        /// instruction << 32 | budget, both counted from the start of the
+        /// trace) and may run `ops` several times; they return `taken << 63 | executed << 32 | next PC`
+        /// (taken: the last instruction redirected the PC).
+        pub fn compile(&mut self, pc: u32, ops: &[Ins], shape: Shape) -> Option<TraceFn> {
+            let id = self.define(pc, ops, shape)?;
+            self.finish(pc)?;
+            Some(self.code(id))
+        }
+
+        /// Entry of a function defined before the last [`Self::finish`].
+        pub fn code(&self, id: cranelift_module::FuncId) -> TraceFn {
+            unsafe { std::mem::transmute::<*const u8, TraceFn>(self.module.get_finalized_function(id)) }
+        }
+
+        /// Make everything defined so far executable.
+        pub fn finish(&mut self, pc: u32) -> Option<()> {
+            if let Err(e) = self.module.finalize_definitions() {
+                if crate::env_flag!("METAEMU_JIT_ERR") { eprintln!("[JITERR] finalize t{} @{:08x}: {:?}", self.n, pc, e); }
+                return None;
+            }
+            Some(())
+        }
+
+        /// Translate without making the code executable yet; see [`Self::compile`].
+        pub fn define(&mut self, pc: u32, ops: &[Ins], shape: Shape) -> Option<cranelift_module::FuncId> {
+            let f2 = self.fs2340;
             let ptr = self.module.target_config().pointer_type();
             self.ctx.func.signature.params.clear();
             self.ctx.func.signature.returns.clear();
@@ -476,9 +523,48 @@ mod native {
                 stc.returns.push(AbiParam::new(types::I64));
                 let stc_id = b.func.dfg.signatures.push(stc);
                 let link_slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 8, 3));
-                let env = Env { regs, cpu, ptr, fl, slot: link_slot, ld: rld, st: rst, range: rrg, sync: rsy };
+                // The trace loops onto itself: by its final branch or a hardware loop.
+                let n_ops = ops.len() as u32;
+                let self_loop = f2 && (shape.hw_loop != 0 || matches!(ops.last(), Some(Ins { op: Op::Branch { target, .. }, cc: 0, .. }) if *target == pc));
+                let tot = if self_loop { let v = b.declare_var(types::I64); let z = b.ins().iconst(types::I64, 0); b.def_var(v, z); Some(v) } else { None };
+                let (gregs, tab) = if f2 {
+                    (b.ins().load(ptr, fl, cpu, offset_of!(MetaCpu, jit_gregs) as i32), b.ins().load(ptr, fl, cpu, offset_of!(MetaCpu, jit_page_tab) as i32))
+                } else { (regs, regs) };
+                let env = Env { regs, cpu, ptr, fl, slot: link_slot, ld: rld, st: rst, range: rrg, sync: rsy, fs2340: f2, gregs, tab, tot };
+                let budget = if shape.any { b.ins().band_imm(lookup_fn_param, 0xffff_ffff) } else { lookup_fn_param };
+                // `any`: one entry per instruction, else only the first.
+                let starts: Vec<Block> = (0..if shape.any { ops.len() } else { 1 }).map(|_| b.create_block()).collect();
+                let top = starts[0];
+                if shape.any {
+                    let from = b.ins().ushr_imm(lookup_fn_param, 32);
+                    let from = b.ins().ireduce(types::I32, from);
+                    let calls: Vec<_> = starts.iter().map(|&s| cranelift_codegen::ir::BlockCall::new(s, [], &mut b.func.dfg.value_lists)).collect();
+                    // No block twice in the table: the loop counter's phi
+                    // arguments would be added once per mention.
+                    let bad = b.create_block();
+                    let other = cranelift_codegen::ir::BlockCall::new(bad, [], &mut b.func.dfg.value_lists);
+                    let table = b.create_jump_table(cranelift_codegen::ir::JumpTableData::new(other, &calls));
+                    b.ins().br_table(from, table);
+                    b.set_cold_block(bad);
+                    b.switch_to_block(bad);
+                    b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+                    b.switch_to_block(top);
+                } else if f2 { b.ins().jump(top, &[]); b.switch_to_block(top); }
+                // Another whole pass fits after this one: count it, start over.
+                let again = |b: &mut FunctionBuilder| -> Block {
+                    let (more, no) = (b.create_block(), b.create_block());
+                    let t = b.use_var(tot.unwrap());
+                    let t1 = b.ins().iadd_imm(t, n_ops as i64);
+                    let need = if shape.any { b.ins().iadd_imm(t1, 1) } else { b.ins().iadd_imm(t1, n_ops as i64) };
+                    let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, need, budget);
+                    b.ins().brif(fits, more, &[], no, &[]);
+                    b.switch_to_block(more);
+                    b.def_var(tot.unwrap(), t1);
+                    no
+                };
                 // (executed << 32) | pc
                 let pack = |b: &mut FunctionBuilder, k: u32, pcv: Value| -> Value {
+                    if f2 { return env.leave(b, k, true, pcv); }
                     let p = b.ins().uextend(types::I64, pcv);
                     let kk = b.ins().iconst(types::I64, (k as i64) << 32);
                     b.ins().bor(p, kk)
@@ -487,7 +573,7 @@ mod native {
                     match s {
                         Src::Zero => b.ins().iconst(types::I32, 0),
                         Src::Imm(v) => b.ins().iconst(types::I32, v as i32 as i64),
-                        Src::Reg(u, n) => b.ins().load(types::I32, fl, regs, reg_off(u, n)),
+                        Src::Reg(u, n) => b.ins().load(types::I32, fl, env.rb(u, n), reg_off(u, n)),
                         Src::RdPop => env.pop(b).0,
                     }
                 };
@@ -564,15 +650,30 @@ mod native {
                     b.switch_to_block(exit);
                     let atv = b.ins().iconst(types::I32, at as i32 as i64);
                     let r_red = pack(b, k + 1, atv);
-                    let r_err = pack(b, k, atv);
+                    let r_err = env.leave(b, k, false, atv);
                     let is2 = b.ins().icmp_imm(IntCC::Equal, rv, 2);
                     let r = b.ins().select(is2, r_red, r_err);
                     b.ins().return_(&[r]);
                 };
                 let mut ret: Option<Value> = None;
-                let mut end = pc.wrapping_add(4 * ops.len() as u32);
+                let mut end = ops.last().map_or(pc, |i| i.at.wrapping_add(i.len));
                 for (k, ins) in ops.iter().enumerate() {
-                    let at = pc.wrapping_add(4 * k as u32);
+                    let at = ins.at;
+                    let next = at.wrapping_add(ins.len);
+                    if shape.any && k > 0 {
+                        b.ins().jump(starts[k], &[]);
+                        b.switch_to_block(starts[k]);
+                        let (out, go) = (b.create_block(), b.create_block());
+                        b.set_cold_block(out);
+                        let done = env.count(&mut b, k as u32);
+                        let stop = b.ins().icmp(IntCC::Equal, done, budget);
+                        b.ins().brif(stop, out, &[], go, &[]);
+                        b.switch_to_block(out);
+                        let atv = b.ins().iconst(types::I32, at as i32 as i64);
+                        let r = env.leave(&mut b, k as u32, false, atv);
+                        b.ins().return_(&[r]);
+                        b.switch_to_block(go);
+                    }
                     let skip = if ins.cc != 0 {
                         let t = cond_val(&mut b, ins.cc);
                         let (body, skip) = (b.create_block(), b.create_block());
@@ -590,7 +691,7 @@ mod native {
                                 let x2 = src(&mut b, da);
                                 let y2 = src(&mut b, db);
                                 let r2 = match major { 0 => b.ins().iadd(x2, y2), 1 => b.ins().isub(x2, y2), 2 => b.ins().band(x2, y2), 3 => b.ins().bor(x2, y2), _ => b.ins().bxor(x2, y2) };
-                                b.ins().store(fl, r2, regs, reg_off(dd.0, dd.1));
+                                b.ins().store(fl, r2, env.rb(dd.0, dd.1), reg_off(dd.0, dd.1));
                             }
                             let r = match major { 0 => b.ins().iadd(x, y), 1 => b.ins().isub(x, y), 2 => b.ins().band(x, y), 3 => b.ins().bor(x, y),
                                 6 => b.ins().imul(x, y),
@@ -599,10 +700,10 @@ mod native {
                             if setf { alu_flags(&mut b, major, x, y, r); }
                             let r = if cc == 0 { r } else {
                                 let t = cond_val(&mut b, cc);
-                                let old = b.ins().load(types::I32, fl, regs, reg_off(dst.0, dst.1));
+                                let old = b.ins().load(types::I32, fl, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                                 b.ins().select(t, r, old)
                             };
-                            b.ins().store(fl, r, regs, reg_off(dst.0, dst.1));
+                            b.ins().store(fl, r, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                         }
                         Op::Cmp { a, b: bb, tst } => {
                             let x = src(&mut b, a);
@@ -646,16 +747,16 @@ mod native {
                             }
                             if let Some((x2, dd)) = dual_vals {
                                 let r2 = match kind { 0 => b.ins().ishl(x2, s), 1 => b.ins().ushr(x2, s), _ => b.ins().sshr(x2, s) };
-                                b.ins().store(fl, r2, regs, reg_off(dd.0, dd.1));
+                                b.ins().store(fl, r2, env.rb(dd.0, dd.1), reg_off(dd.0, dd.1));
                             }
-                            b.ins().store(fl, r, regs, reg_off(dst.0, dst.1));
+                            b.ins().store(fl, r, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                         }
                         Op::AddrMod { sub, dst, a, b: bb } => {
                             let x = src(&mut b, a);
                             let y = src(&mut b, bb);
                             let r = if sub { b.ins().isub(x, y) } else { b.ins().iadd(x, y) };
                             let r = if crate::env_flag!("METAEMU_NO_MODULO_ADD") { r } else { env.modwrap(&mut b, dst.0, x, r) };
-                            b.ins().store(fl, r, regs, reg_off(dst.0, dst.1));
+                            b.ins().store(fl, r, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                         }
                         Op::Interp { w, tp, .. } => {
                             let cont = b.create_block();
@@ -677,20 +778,20 @@ mod native {
                             let atv = b.ins().iconst(types::I32, at as i32 as i64);
                             let r = pack(&mut b, k as u32 + 1, atv);
                             b.ins().return_(&[r]);
-                            bail_block(&mut b, &env, bail, k as u32, at, w, tp);
+                            bail_block(&mut b, &env, bail, k as u32, ins);
                             b.switch_to_block(cont);
                         }
                         Op::Sync => {
                             let (bail, dead) = (b.create_block(), b.create_block());
                             b.ins().jump(bail, &[]);
-                            bail_block(&mut b, &env, bail, k as u32, at, ins.w, ins.tp);
+                            bail_block(&mut b, &env, bail, k as u32, ins);
                             b.switch_to_block(dead);
                         }
                         Op::X(x) => {
                             let (fail, slow, cont) = (b.create_block(), b.create_block(), b.create_block());
                             emit(&mut b, &env, x, &mut alu_flags, fail, slow);
                             b.ins().jump(cont, &[]);
-                            if matches!(x, Xop::RaLoad { .. } | Xop::RdStore { .. }) { bail_block(&mut b, &env, fail, k as u32, at, ins.w, ins.tp); }
+                            if matches!(x, Xop::RaLoad { .. } | Xop::RdStore { .. }) { bail_block(&mut b, &env, fail, k as u32, ins); }
                             else { b.switch_to_block(fail); b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1)); }
                             b.set_cold_block(slow);
                             b.switch_to_block(slow);
@@ -698,26 +799,28 @@ mod native {
                             else { b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1)); }
                             b.switch_to_block(cont);
                         }
-                        Op::Call { target, link, ret: r4 } => {
+                        Op::Call { target, link, .. } => {
+                            let r4 = next;
                             let v = b.ins().iconst(types::I32, r4 as i32 as i64);
-                            b.ins().store(fl, v, regs, reg_off(link.0, link.1));
+                            b.ins().store(fl, v, env.rb(link.0, link.1), reg_off(link.0, link.1));
                             let t = b.ins().iconst(types::I32, target as i32 as i64);
                             ret = Some(pack(&mut b, k as u32 + 1, t));
                         }
-                        Op::Jump { base, off, call, ret: r4 } => {
+                        Op::Jump { base, off, call, .. } => {
+                            let r4 = next;
                             let bv = src(&mut b, Src::Reg(base.0, base.1));
                             let t = b.ins().iadd_imm(bv, off as i64);
-                            if call { let v = b.ins().iconst(types::I32, r4 as i32 as i64); b.ins().store(fl, v, regs, reg_off(base.0, base.1)); }
+                            if call { let v = b.ins().iconst(types::I32, r4 as i32 as i64); b.ins().store(fl, v, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
                             ret = Some(pack(&mut b, k as u32 + 1, t));
                         }
                         Op::Swap { a, b: bb, pc: at_pc } => {
                             // exec Swap: a = PC or [su]; b = PC+4 (if du is PC) or [du];
                             // su <- b, du <- a.
                             let av = match a { None => b.ins().iconst(types::I32, at_pc as i32 as i64), Some(r) => src(&mut b, Src::Reg(r.0, r.1)) };
-                            let bv = match bb { None => b.ins().iconst(types::I32, at_pc.wrapping_add(4) as i32 as i64), Some(r) => src(&mut b, Src::Reg(r.0, r.1)) };
+                            let bv = match bb { None => b.ins().iconst(types::I32, next as i32 as i64), Some(r) => src(&mut b, Src::Reg(r.0, r.1)) };
                             let mut newpc = None;
-                            match a { None => newpc = Some(bv), Some(r) => { b.ins().store(fl, bv, regs, reg_off(r.0, r.1)); } }
-                            match bb { None => newpc = Some(av), Some(r) => { b.ins().store(fl, av, regs, reg_off(r.0, r.1)); } }
+                            match a { None => newpc = Some(bv), Some(r) => { b.ins().store(fl, bv, env.rb(r.0, r.1), reg_off(r.0, r.1)); } }
+                            match bb { None => newpc = Some(av), Some(r) => { b.ins().store(fl, av, env.rb(r.0, r.1), reg_off(r.0, r.1)); } }
                             if let Some(p) = newpc { ret = Some(pack(&mut b, k as u32 + 1, p)); }
                         }
                         Op::Multi { get, is64, ru, regs: rl, count, base } => {
@@ -749,8 +852,8 @@ mod native {
                                         continue;
                                     }
                                     let v = b.ins().load(types::I32, mf, ha, o);
-                                    b.ins().store(fl, v, regs, reg_off(ru, rn));
-                                    if is64 { let v = b.ins().load(types::I32, mf, ha, o + 4); b.ins().store(fl, v, regs, reg_off(pair_unit(ru), rn)); }
+                                    b.ins().store(fl, v, env.rb(ru, rn), reg_off(ru, rn));
+                                    if is64 { let v = b.ins().load(types::I32, mf, ha, o + 4); b.ins().store(fl, v, env.rb(pair_unit(ru), rn), reg_off(pair_unit(ru), rn)); }
                                 }
                                 if !get {
                                     env.touch(&mut b, addr);
@@ -767,14 +870,14 @@ mod native {
                             let bail = b.create_block();
                             let cont = b.create_block();
                             b.ins().brif(okv, cont, &[], bail, &[]);
-                            bail_block(&mut b, &env, bail, k as u32, at, ins.w, ins.tp);
+                            bail_block(&mut b, &env, bail, k as u32, ins);
                             b.switch_to_block(cont);
                             let sz = b.ins().iconst(types::I32, step as i64);
                             for (i, &rn) in rl[..count as usize].iter().enumerate() {
                                 let a = b.ins().iadd_imm(addr, (i as u32 * step) as i64);
                                 if get {
-                                    let dlo = b.ins().iadd_imm(regs, reg_off(ru, rn) as i64);
-                                    let dhi = b.ins().iadd_imm(regs, reg_off(pair_unit(ru), rn) as i64);
+                                    let dlo = b.ins().iadd_imm(env.rb(ru, rn), reg_off(ru, rn) as i64);
+                                    let dhi = b.ins().iadd_imm(env.rb(pair_unit(ru), rn), reg_off(pair_unit(ru), rn) as i64);
                                     b.ins().call(rld, &[cpu, dlo, dhi, a, sz]);
                                 } else {
                                     let lo = src(&mut b, Src::Reg(ru, rn));
@@ -785,22 +888,22 @@ mod native {
                             b.ins().jump(done, &[]);
                             b.switch_to_block(done);
                             let nb = b.ins().iadd_imm(addr, (count * step) as i64);
-                            b.ins().store(fl, nb, regs, reg_off(base.0, base.1));
+                            b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1));
                         }
                         Op::Mov { dst, src: sr, cc } => {
                             let v = src(&mut b, Src::Reg(sr.0, sr.1));
                             let v = if cc == 0 { v } else {
                                 let t = cond_val(&mut b, cc);
-                                let old = b.ins().load(types::I32, fl, regs, reg_off(dst.0, dst.1));
+                                let old = b.ins().load(types::I32, fl, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                                 b.ins().select(t, v, old)
                             };
-                            b.ins().store(fl, v, regs, reg_off(dst.0, dst.1));
+                            b.ins().store(fl, v, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                         }
                         Op::MinMax { kind, dst, a, b: bb } => {
                             let x = src(&mut b, a);
                             let y = src(&mut b, bb);
                             let r = match kind { 0 => b.ins().smin(x, y), _ => b.ins().smax(x, y) };
-                            b.ins().store(fl, r, regs, reg_off(dst.0, dst.1));
+                            b.ins().store(fl, r, env.rb(dst.0, dst.1), reg_off(dst.0, dst.1));
                         }
                         Op::Mem { get, size, reg, base, off, ua, pp } => {
                             let basev = src(&mut b, Src::Reg(base.0, base.1));
@@ -811,24 +914,24 @@ mod native {
                             if get {
                                 // Interpreter order: base update, then destination(s).
                                 let (lo, hi) = env.load(&mut b, addr, size, bail);
-                                if let Some(nb) = nb { b.ins().store(fl, nb, regs, reg_off(base.0, base.1)); }
-                                b.ins().store(fl, lo, regs, reg_off(reg.0, reg.1));
-                                if size == 8 { b.ins().store(fl, hi, regs, reg_off(pair_unit(reg.0), reg.1)); }
+                                if let Some(nb) = nb { b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
+                                b.ins().store(fl, lo, env.rb(reg.0, reg.1), reg_off(reg.0, reg.1));
+                                if size == 8 { b.ins().store(fl, hi, env.rb(pair_unit(reg.0), reg.1), reg_off(pair_unit(reg.0), reg.1)); }
                             } else {
                                 let lo = src(&mut b, Src::Reg(reg.0, reg.1));
                                 let hi = if size == 8 { src(&mut b, Src::Reg(pair_unit(reg.0), reg.1)) } else { b.ins().iconst(types::I32, 0) };
                                 env.store(&mut b, addr, size, lo, hi, bail);
-                                if let Some(nb) = nb { b.ins().store(fl, nb, regs, reg_off(base.0, base.1)); }
+                                if let Some(nb) = nb { b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
                             }
                             let cont = b.create_block();
                             b.ins().jump(cont, &[]);
-                            bail_block(&mut b, &env, bail, k as u32, at, ins.w, ins.tp);
+                            bail_block(&mut b, &env, bail, k as u32, ins);
                             b.switch_to_block(cont);
                         }
                         Op::Branch { target, cc, rpt } => {
                             // Condition on the current flags. Last op: select;
                             // interior op (superblock): side exit when taken.
-                            if k + 1 == ops.len() { end = at.wrapping_add(4); }
+                            if k + 1 == ops.len() { end = next; }
                             let f = b.ins().load(types::I32, fl, regs, ct_off(2));
                             let bit = |b: &mut FunctionBuilder, k: i64| { let t = b.ins().ushr_imm(f, k); b.ins().band_imm(t, 1) };
                             let (c, v, n, z) = (bit(&mut b, 0), bit(&mut b, 1), bit(&mut b, 2), bit(&mut b, 3));
@@ -856,7 +959,21 @@ mod native {
                                 t
                             } else { take };
                             let tgt = b.ins().iconst(types::I32, target as i32 as i64);
-                            if k + 1 == ops.len() {
+                            if f2 {
+                                // Not taken goes on below (hardware loop ends included).
+                                let (exit, cont) = (b.create_block(), b.create_block());
+                                b.ins().brif(take, exit, &[], cont, &[]);
+                                b.switch_to_block(exit);
+                                if self_loop && target == pc && k + 1 == ops.len() {
+                                    let no = again(&mut b);
+                                    b.ins().jump(top, &[]);
+                                    b.switch_to_block(no);
+                                }
+                                let tgt = b.ins().iconst(types::I32, target as i32 as i64);
+                                let r = env.leave(&mut b, k as u32 + 1, true, tgt);
+                                b.ins().return_(&[r]);
+                                b.switch_to_block(cont);
+                            } else if k + 1 == ops.len() {
                                 let nxt = b.ins().iconst(types::I32, end as i32 as i64);
                                 let sel = b.ins().select(take, tgt, nxt);
                                 ret = Some(pack(&mut b, ops.len() as u32, sel));
@@ -878,6 +995,48 @@ mod native {
                         b.switch_to_block(skip);
                     }
                 }
+                if f2 {
+                    let r = match ret {
+                        Some(r) => r,
+                        None => {
+                            if shape.hw_loop != 0 {
+                                // The loop registers still describe this trace: next turn here.
+                                let (s0, e0, c0) = if shape.hw_loop == 2 { (8, 9, 10) } else { (5, 6, 7) };
+                                let last = ops[ops.len() - 1].at;
+                                let ct = |b: &mut FunctionBuilder, n: usize| b.ins().load(types::I32, fl, regs, ct_off(n));
+                                let (sv, ev, cv) = (ct(&mut b, s0), ct(&mut b, e0), ct(&mut b, c0));
+                                let x = b.ins().icmp_imm(IntCC::Equal, sv, pc as i32 as i64);
+                                let y = b.ins().icmp_imm(IntCC::Equal, ev, last as i32 as i64);
+                                let z = b.ins().icmp_imm(IntCC::NotEqual, cv, 0);
+                                let mut on = b.ins().band(x, y);
+                                on = b.ins().band(on, z);
+                                if shape.hw_loop == 1 {
+                                    // TXL2, the inner loop, has priority.
+                                    let (s2, e2, c2) = (ct(&mut b, 8), ct(&mut b, 9), ct(&mut b, 10));
+                                    let x = b.ins().icmp_imm(IntCC::Equal, s2, 0);
+                                    let y = b.ins().icmp_imm(IntCC::NotEqual, e2, last as i32 as i64);
+                                    let z = b.ins().icmp_imm(IntCC::Equal, c2, 0);
+                                    let o = b.ins().bor(x, y);
+                                    let o = b.ins().bor(o, z);
+                                    on = b.ins().band(on, o);
+                                }
+                                let (turn, out) = (b.create_block(), b.create_block());
+                                b.ins().brif(on, turn, &[], out, &[]);
+                                b.switch_to_block(turn);
+                                let no = again(&mut b);
+                                let c1 = b.ins().iadd_imm(cv, -1);
+                                b.ins().store(fl, c1, regs, ct_off(c0));
+                                b.ins().jump(top, &[]);
+                                b.switch_to_block(no);
+                                b.ins().jump(out, &[]);
+                                b.switch_to_block(out);
+                            }
+                            let e = b.ins().iconst(types::I32, end as i32 as i64);
+                            env.leave(&mut b, n_ops, false, e)
+                        }
+                    };
+                    b.ins().return_(&[r]);
+                } else {
                 // ---- Trace linking: at the end of a trace, try to jump
                 // directly to the next compiled trace instead of returning
                 // to Rust. Only when ret == None (natural fallthrough).
@@ -937,6 +1096,7 @@ mod native {
                 b.switch_to_block(ret_blk);
                 let final_val = b.ins().load(types::I64, fl, sp, 0);
                 b.ins().return_(&[final_val]);
+                }
 
                 b.seal_all_blocks();
                 b.finalize(fcfg);
@@ -947,17 +1107,13 @@ mod native {
             }
             self.module.clear_context(&mut self.ctx);
             if res.is_err() { return None; }
-            if let Err(e) = self.module.finalize_definitions() {
-                if crate::env_flag!("METAEMU_JIT_ERR") { eprintln!("[JITERR] finalize t{} @{:08x}: {:?}", self.n, pc, e); }
-                return None;
-            }
-            let code = self.module.get_finalized_function(id);
-            Some(unsafe { std::mem::transmute::<*const u8, TraceFn>(code) })
+            Some(id)
         }
     }
 }
 #[cfg(feature = "jit")]
 pub use native::{Compiler, TraceFn};
+
 
 /// A compiled trace at `pc`: `n` words; cycles if the final branch is not
 /// taken (`cycles`) or taken (`cycles_t`).
