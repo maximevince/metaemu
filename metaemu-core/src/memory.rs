@@ -137,6 +137,8 @@ pub struct Memory {
     pub(crate) next_audio_us: Option<u64>,
     /// Time of the next event of the FS2340 broadcast receiver (idle skip).
     pub(crate) next_radio_us: Option<u64>,
+    /// The same for the FS2340 error corrector.
+    pub(crate) next_corrector_us: Option<u64>,
     /// Audio-out MDC lists whose completion is deferred to (due_us, ch, irq).
     deferred_lists: Vec<(u64, Arc<Mutex<dyn Peripheral>>, u8, bool, bool)>,
     /// METAEMU_DMA_PACE=live: audio-out descriptors in flight, one per
@@ -173,6 +175,7 @@ impl Clone for Memory {
             now_us: self.now_us,
             next_audio_us: None,
             next_radio_us: None,
+            next_corrector_us: None,
             deferred_lists: self.deferred_lists.clone(),
             live_desc: self.live_desc.clone(),
         }
@@ -292,6 +295,7 @@ impl Memory {
             now_us: 0,
             next_audio_us: None,
             next_radio_us: None,
+            next_corrector_us: None,
             deferred_lists: Vec::new(),
             live_desc: Vec::new(),
         }
@@ -314,7 +318,7 @@ impl Memory {
 
     /// Microseconds until the earliest deferred DMA completion (idle skip).
     pub fn next_deferred_dma_us(&self) -> Option<u64> {
-        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0)).chain(self.next_audio_us).chain(self.next_radio_us)
+        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0)).chain(self.next_audio_us).chain(self.next_radio_us).chain(self.next_corrector_us)
             .map(|d| d.saturating_sub(self.now_us).max(1)).min()
     }
 

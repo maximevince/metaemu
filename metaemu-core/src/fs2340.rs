@@ -13,7 +13,7 @@ use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::fs2340_audio::{Fs2340AudioDma, Fs2340AudioPort, Fs2340AudioRegs};
 use crate::peripherals::{
-    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset::Fs2340Reset, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, fs2340_i2c::Fs2340I2c, fs2340_radio::Fs2340RadioPort, usb_host_fat32::MscDevice,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset::Fs2340Reset, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, fs2340_i2c::Fs2340I2c, fs2340_radio::Fs2340RadioPort, fs2340_fec::Fs2340FecPort, usb_host_fat32::MscDevice,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -167,7 +167,8 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
     let audio_dma = Fs2340AudioDma::new(audio_regs.clone(), irq.clone(), memory.audio.clone());
     let audio = Fs2340AudioPort::all(&audio_regs).into_iter().chain([Arc::new(Mutex::new(audio_dma)) as _]);
     let radio = Fs2340RadioPort::all(irq.clone());
-    for peripheral in peripherals.into_iter().chain(audio).chain(radio) {
+    let corrector = Fs2340FecPort::all(irq.clone());
+    for peripheral in peripherals.into_iter().chain(audio).chain(radio).chain(corrector) {
         let map = peripheral.lock().unwrap();
         let region = MemRegion::mmio(map.base_addr(), map.size(), map.name().to_owned(), peripheral.clone());
         memory.add_region(region);
