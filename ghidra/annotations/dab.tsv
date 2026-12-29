@@ -28,8 +28,31 @@ func	b194ad64	tuner_task	CTuning Task: runs the queued frequency changes.
 func	b194aec0	tuner_queue_frequency	Driver function +0x3c: queues a frequency change and calls back.
 func	b194b068	tuner_agc	Driver function +0x54: sets the analogue gain from the measured level.
 func	b194d4c8	dabphyTask	Task that owns the DAB physical layer.
+func	b1938908	fib_crc	Checks the CRC of the FIBs.
+func	b193cec0	dabplus_collect	Collects the five logical frames of a superframe.
+func	b193d95c	dabplus_fire_code	Checks the fire code of the superframe header.
+func	b193dabc	dabplus_correct	Reed-Solomon correction, column by column.
+func	b193dcf4	dabplus_au_crc	CRC of each access unit, then the AAC decoder.
+func	b19451fc	aac_decode_unit	Decodes one access unit (task AACDdecT).
+func	b194e1fc	dab_block_callback	Passes decoded FIC and MSC blocks to dabphyTask.
+func	80910f48	core_set_timer_divider	Core clock in Hz to the divider of the 1 MHz timer, 0x04830140 (0x154: 341 MHz).
+func	808916e8	aac_window_overlap	Window and overlap-add, 16-bit output.
+func	80891858	aac_scale	Block scaling before the output window.
+func	80891918	sbr_synthesis_window	Window and overlap-add, 16-bit output.
+func	80891ac8	sbr_analysis_window	320 samples in, 64 values out.
+func	808920a0	sbr_hf_generation	High frequency generation filter (role from its place in the chain).
+func	80892494	fft_bit_reverse	Copy in bit-reversed order.
+func	80892524	fft_radix2	Complex FFT, 2^n points.
+func	808927e4	imdct_pre_twiddle	First step of the 960-sample IMDCT.
+func	80892930	imdct_post_twiddle	Last step of the 960-sample IMDCT.
+func	80892a88	sbr_dct_post	After the FFT of the SBR synthesis.
+func	80892c48	sbr_dct_pre	Before it.
+func	80893288	fft32	Complex FFT of 32 points.
+func	80893bdc	dft15	DFT of 15 points.
+func	80893e24	imdct_twiddle_15x32	Twiddle factors between the 32 and 15 point transforms.
 func	OLY5_code:b7031044	phy_set_state	phy_set_state(state, reset, phy). 0 stop, 1 tuned, 2 fine sync, 3 receive, 5 coarse frequency, 6 find null symbol, 9 spectrum.
 func	OLY5_code:b70315d4	phy_control_task	Message loop of the state machine; messages come from the coprocessor events.
+func	OLY5_code:b7038940	phy_on_frame_timing	Event 8: turns the position in the frame, in symbols, into samples to skip (b70387f0).
 func	OLY5_code:b7032074	phy_on_frequency_offset	Message 2 (event 7).
 func	OLY5_code:b703249c	phy_on_sync_result	Messages 0 and 1 (events 3 and 8). Tries modes 1 to 4; after five rounds without a correlation above 1000 it reports no signal (status 0xfb).
 func	OLY5_code:b7033a08	phy_agc_isr	SCP bit 0x800000: gain, DC offset and IQ balance. Every 0.5 ms while tuning.
@@ -40,9 +63,14 @@ func	OLY5_code:b70381fc	phy_command_done	Releases phy_command.
 func	OLY5_code:b70399dc	viterbi_add_segment	viterbi_add_segment(steps, blocks, puncturing, last): 0x02048018 to 0x02048028.
 func	OLY5_code:b7039b34	viterbi_start_job	Four profile segments, then the six tail steps with vector 0xcccccc.
 func	OLY5_code:b7039c70	viterbi_next_job	Starts the next FIC or MSC decoding job.
-func	OLY5_code:b703a5ac	viterbi_done_isr	Reads the error count from 0x02048044 and queues the result.
+func	OLY5_code:b703a5ac	viterbi_done_isr	Reads the corrected bits from 0x02048044 and queues the result.
 func	OLY5_code:b703a740	viterbi_task	Passes decoded blocks on.
 func	OLY5_code:b703a900	viterbi_init	Generator polynomials, energy dispersal polynomial, pipelines.
+func	OLY5_code:b7038fcc	rs_decode	Queues Reed-Solomon code words and waits for them. Used by DAB+.
+func	OLY5_code:b7043788	rs_read_counters	Corrected symbols, uncorrectable words: radio memory items 0x7f, 0x97, 0x73, 0x7d.
+func	OLY5_code:b7043ad4	rs_setup	Field polynomial, length and parity of the decoder at 0x0204c000.
+func	OLY5_code:b704478c	rs_start_job	Number of words and data item, then 0x0204d97c and 0x0207f848.
+func	OLY5_code:b7044d2c	rs_done_isr	End of pipeline 1.
 func	OLY5_code:b703b530	mcp_send_command	Writes a code address to the mailbox, item 0x18020.
 func	OLY5_code:b703d288	mcp_prepare_command	Parameters and code address of each command.
 func	OLY5_code:b703f324	mcp_set_sample_buffers	Two sample buffers and the number of samples to keep and skip.

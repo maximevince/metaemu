@@ -37,10 +37,11 @@ of the controller at 0x04820000.
 | Audio ports and DMA | 0x02013800, 0x02013a00, 0x02013e00, 0x02014000 | - | separate work |
 | Radio memory (GRAM) | 0x37000000, 0xe2880000 | - | modelled, with its item formats |
 | DAB/FM tuner | 0x02017000-0x0201733c | - | registers only; the channel can be read from them |
-| DAB/FM signal conditioning processor (SCP) | 0x02041000 | 9 (raw) | gain control interrupt only |
-| DAB/FM modulation coprocessor (MCP) | 0x02001000 | 8 (raw) | DAB commands answered as if there were no signal |
-| DAB sample pipelines | 0x02006000, 0x02054200-0x02055a08, 0x0207f000 | 36 (raw) | unmapped |
-| DAB error corrector (Viterbi) | 0x02048000 | pipeline 4 | unmapped |
+| DAB/FM signal conditioning processor (SCP) | 0x02041000 | 9 (raw) | gain control interrupt; its mixer and resampler settings are applied to the recording |
+| DAB/FM modulation coprocessor (MCP) | 0x02001000 | 8 (raw) | its DAB code is replaced natively; no FM |
+| DAB sample pipelines | 0x02006000, 0x02054200-0x02055a08, 0x0207f000 | 36 (raw) | those of the two error correctors |
+| Convolutional decoder (Viterbi) | 0x02048000 | pipeline 4 | modelled |
+| Reed-Solomon decoder | 0x0204c000-0x0204d97c | pipeline 1 | modelled for the DAB+ code |
 | Chip identity words | 0x02013160-0x0201316c | - | unmapped, reads 0 |
 | Clock, pin and DDR set-up | several, see below | - | unmapped, writes only |
 
@@ -192,10 +193,40 @@ Code: resident SCP, MCP and tuner drivers at b1947000-b1959700, the DAB physical
 layer in overlay 5 ("DAB PHY V3.1.2"). Names: `ghidra/annotations/dab.tsv`.
 Register values below were read from the running firmware, tuned to channel 5A.
 
-**What the model does.** `fs2340_radio.rs` answers the MCP commands of the DAB
-code as if the antenna received nothing. The full scan visits channels 5A to
-13F, reports "Keine Station gefunden" after about 83 s of emulated time and
-opens the DAB menu. FM opens its screen at 87.50 MHz. There is no sample path.
+**What the model does.** Without a recording, `fs2340_radio.rs` answers the MCP
+commands of the DAB code as if the antenna received nothing. The full scan
+visits channels 5A to 13F, reports "Keine Station gefunden" after about 83 s of
+emulated time and opens the DAB menu. FM opens its screen at 87.50 MHz.
+
+With a recording the DAB receiver works through to the loudspeaker. The
+recording takes the place of the tuner, mixer and resampler, and
+`fs2340_dab.rs` that of the code in the MCP. `fs2340_fec.rs` models the two error
+correctors, which are hardware. Everything else is firmware: tuning, the control
+loops for frequency and timing, the station list, the DAB+ superframes, the
+HE-AAC decoder, text and pictures.
+
+### Receiving a recording
+
+    metaemu-cli run-fs2340 ... --dab-iq 223936=12A.cu8
+
+`--dab-iq [FREQ_KHZ=]FILE` may be given once per channel. The file holds
+unsigned 8-bit I and Q pairs at 2.048 Msps, as `rtl_sdr -s 2048000` writes them.
+Without FREQ_KHZ the frequency is taken from a file name such as
+`12A-223936kHz-2048k.cu8`. `METAEMU_DAB_IQ` does the same for metaemu-ui, with
+commas between recordings. Channels without a recording have no signal.
+
+The recording repeats without end. At the seam the receiver loses the frame and
+finds it again; the sound stops for one to two seconds.
+
+The option also changes two things about time:
+
+- The core runs at 341 MHz. The firmware programs the divider of the 1 MHz timer,
+  0x04830140, with 0x154 (80910f48), so this is the real clock. The
+  emulator's usual 166 MHz leaves too little for the AAC decoder while thread 1
+  computes a key, which it does after every start. `METAEMU_CPU_MHZ` overrides it.
+- The native big-number routines of `hle.rs` share the core with the other
+  thread for as long as they would take (`hle_share`). Otherwise thread 0 stands
+  still during each of them, and falls behind the signal.
 
 ### Radio memory
 
@@ -253,7 +284,8 @@ address), 0x0207f844 (samples to keep) and 0x0207f84c (samples to skip) are set
 by b703f324: in reception 2048 to keep and 504 to skip, which is one symbol
 without its guard interval, and the null symbol length minus 2048 at the start of a
 frame. One sample per item, I and Q in the two 12-bit halves, is inferred from
-the item formats; which half is I was not determined.
+the item formats; which half is I was not determined. The model does not fill
+these buffers, since only the MCP code reads them.
 
 ### Modulation coprocessor
 
@@ -268,65 +300,129 @@ A command is a code address written to item 0x18020. Events come back in a ring
 of 16: codes at 0x19004, values at 0x19014, write index 0x19024, read index
 0x19025, with interrupt bit 29.
 
-| Command | Use | Event | Meaning (value) |
+| Command | Use | Event | Meaning of the value |
 |---|---|---|---|
 | 0xaa | prepare a program change | 9 | ready: the CPU sets the buffers and sends the next command |
 | 0xc2 | idle | 4 | command taken (after every command) |
 | 0xd0 | find the null symbol | 3 | correlation, above 1000 = found |
-| 0xc9 | coarse frequency | 8 | offset in steps |
-| 0xf7 | fine synchronisation | 7 | offset, within +-1000 |
-| 0xe4 | reception | 5, 1, 2, 6 | symbol stored (its number; starts the decoding jobs waiting for it), new frame, and two control values |
+| 0xc9 | frame timing | 8 | position in the frame, in symbols |
+| 0xf7 | carrier offset | 7 | whole carriers, within +-1000; outside: the CPU moves the tuner by 1 kHz and repeats |
+| 0xe4 | reception | 5, 1, 2, 6 | see below |
 | 0xd7 | spectrum | 10 | below 0x2800 = interferer, position in item 0x1b66a |
 
 The search tries the four modes in turn. After five rounds without a
 correlation it reports no signal. Without event 4 the firmware waits forever in
-b7036964; that was the first stall. "Taken after every command", the order of
-the events and the meanings of 5, 1, 2 and 6 are inferred from the handlers.
+b7036964.
 
-### Error corrector, 0x02048000
+This document called command 0xc9 the coarse frequency. It is the timing: the
+handler (b7038940) moves the symbol counter by 2552 samples per step, plus 1528
+for less than five steps and 1632 above. The samples to skip go through items
+0x4102 (once), 0x4103 and 0x4104.
 
-Not software, as this document said before. It does the depuncturing, the
-Viterbi decoding and the energy dispersal of the FIC and of each MSC
-subchannel. The settings are those of EN 300 401:
+Events during reception:
+
+| Event | Value |
+|---|---|
+| 5 | number of the symbol now stored: 0 null, 1 phase reference, 2-4 FIC, 5-76 MSC. Starts the decoding jobs that wait for it |
+| 1 | a logical frame (24 ms) is complete: value of the frame counter, item 0x19813, modulo 5000. Its job is released only if the value is the expected one |
+| 2 | carrier offset, a fraction of the carrier spacing in Q15 |
+| 6 | timing error in samples, within +-504. Also drives the resampling ratio |
+
+What to do with symbol m is in the flags at item 0x196e9 + (item 0x19816) + m:
+1 receive, 2 store, 4 report, 8 last symbol of a logical frame. The bitmap of
+the wanted capacity units is at 0x19064 + (item 0x19817), 54 words.
+
+Soft bits have 4 bits, are signed and positive for a transmitted 0. Bit k of a
+symbol goes to stream k modulo 16. The FIC streams start at the items listed from
+0x409c, the row of the MSC ring at those from 0x40ac. The sign and the order are
+confirmed by reception; the scale is the model's own.
+
+### Convolutional decoder, 0x02048000
+
+It does the depuncturing, the Viterbi decoding and the energy dispersal of the
+FIC and of each MSC subchannel. The settings are those of EN 300 401:
 
 - 0x02048004, 08: generators 0x5b, 0x79, 0x65 (octal 133, 171, 145; 133 twice);
 - 0x02048018-28, once per segment: puncturing vector, steps minus one, number of
   blocks. The 24 vectors PI_1 to PI_24 are at e28ba8e0. The FIC uses 21 blocks
   of PI_16 and 3 of PI_15. Last segment: 6 steps with 0xcccccc;
 - 0x0204802c = 0x221 (x^9 + x^5 + 1), 0x02048030 = all ones: energy dispersal;
-- 0x02048000 = 0xa0000 starts; results: 0x02048044 >> 16 and 0x0204804c >> 8,
-  taken as error counts.
+- 0x02048000 = 0xa0000 starts; 0x02048044 >> 16 is the number of corrected bits.
+  0x0204804c >> 8 is read as well, purpose unknown.
 
-Input: soft bits of 4 bits (from the buffer sizes: 2304 bits of a FIC block fill
-576 units of 16 bits), gathered through 16 pointers, one for each bit index
-modulo 16. For the MSC the pointers run through a ring of 136 rows, which does
-the time deinterleaving (b70479a0). Sign and order of the soft bits were not
-determined. Output: packed bytes in ordinary memory, address from b7039a68. The
-completion interrupt comes from pipeline 4 (b703a5ac). The CPU does the rest:
-FIB parsing, MP2 and AAC decoding.
+Pipeline 3 (0x0207f86c start, f874 base item, f87c length in units of four soft
+bits, f880 item of the pointers) brings the soft bits through 16 pointers, one
+for each stream. For the MSC the pointers run through a ring of 136 rows, which
+does the time deinterleaving (b70479a0). Pipeline 4 (0x0207f878) writes packed
+bytes. Its descriptor is at item 0xe1: 0xe2 the number of bytes, 0xe4 the
+destination item. The output goes to the radio memory, not to ordinary memory as
+this document said.
 
-### Towards reception
+A finished pipeline raises raw line 36: 0x0207f400 bits 15:8 hold its number,
+0x02055a08 clears, 0x02055a04 enables.
 
-"The firmware's own code" includes the MCP code. There are three ways in:
+### Reed-Solomon decoder, 0x0204c000
 
-- A. IQ samples into the SCP buffers, running the MCP code. Needs the
-  instruction set to be worked out from 1568 instructions of about 96 bits, with
-  no manual, assembler or reference trace. Open-ended.
-- B. IQ samples into a native replacement of the MCP code (synchronisation, FFT,
-  differential demodulation, frequency deinterleaving, soft bits), with the
-  events above, and a model of the error corrector, which is hardware. Only
-  the MCP code is replaced. Steps: registers and interrupts (done); error
-  corrector and its pipelines, testable alone with an encoded FIC; reception
-  events with soft bits computed from an ensemble multiplex, until the station
-  list fills; OFDM front end and a file option. The last two take the most time.
-- C. Decoded FIC and MSC bytes at the output of the error corrector. The least
-  work, and only a fallback: it skips everything before the FIB parser.
+RS(120,110) of the DAB+ superframes, one column at a time, corrected in place.
+0x0204c000 holds the field polynomial (0x1d in bits 15:8, that is 0x11d) and at
++0x14 the length, 0x0204d804 the number of parity bytes. Writing 0x0204d97c and
+then 0x0207f848 starts it; pipeline 1 reports the end. Items: 0x91 number of
+words, 0xde item of the data, 0x7f total of corrected symbols, 0x97 total of
+uncorrectable words. The totals wrap at 2^24. Items 0x73 and 0x7d are two more
+totals of unknown meaning.
 
-Test signal: a generator for one mode I ensemble with one service (FIC,
-energy dispersal, convolutional code, interleaving, pi/4-DQPSK, OFDM) can test
-the parts against each other. Recordings at 2.048 Msps in the common format of
-unsigned 8-bit I and Q pairs (`rtl_sdr`) fit the output rate of the SCP: such a
-file replaces the tuner, mixer and resampler, one file per channel.
+### Audio decoder
+
+Thread 0 decodes HE-AAC with 960-sample frames in software. The kernels at
+0x80891000-0x80894960 use DSP instructions that no other part of the firmware
+had needed. Their meaning was worked out from what each kernel has to
+compute, and checked by comparing its output with the formula:
+
+- `DLO ADD`/`DLO SUB` halve the result. Only the first pass of the FFTs uses
+  them. With plain sums the core signal is 2 times and the output 8 times too
+  large, with halving both have the level of other decoders. The rounding is
+  assumed.
+- `DH Tn`: both units compute, one accesses memory.
+- `W` templates and `MOVW RAMX`: signed 16-bit memory operands.
+- TXMODE bits 1:0 = 0 or 1: multiplications take the signed low halves.
+- TXMODE address modes 4 to 7: bit-reversed steps for units of 1, 2, 4, 8 bytes.
+- `D SETD [..],Tn` and `D GETD Tn,[..]` save and restore template definitions.
+- `MDRD #n` drops n entries, one more than the bits set in 13:7.
+- A conditional move from the read pipeline takes its entry even if the
+  condition is false.
+- The `M` flag of multiplications is ignored: its effect is not known, and no
+  comparison showed a difference.
+
+| Kernel | Work |
+|---|---|
+| 808927e4, 80893288, 80893e24, 80893bdc, 80892930 | IMDCT: twiddle, FFT of 32, twiddle, DFT of 15, twiddle |
+| 80891858 | scaling |
+| 808916e8 | window and overlap, 16-bit output |
+| 80891ac8, 80892494, 80892524 | SBR analysis: window, bit reversal, FFT of 16 |
+| 808920a0 | SBR high frequency generation |
+| 80892c48, 80892a88, 80891918 | SBR synthesis: DCT around the FFT of 32, window |
+
+### How reception was checked
+
+With a 45 s recording of channel 12A (ensemble "DAB+ VRT", MER about 9 dB):
+
+- the full scan finds 14 stations, and the list and the station screen show
+  names, text and slideshow pictures;
+- the sound of three stations was compared with an independent chain (own
+  demodulator and Reed-Solomon decoder, then a common AAC library), two of them
+  for 30 s without interruption. In blocks of 0.5 s the correlation of the whole
+  band is above 0.997 for one and above 0.98 for the other, which has
+  parametric stereo. Below 5 kHz the difference is typically 32 to 35 dB under the
+  signal. The level in bands of 2 kHz agrees within 0.2 dB up to 20 kHz (two
+  stations);
+- the interpreter and the native code generator give the same sound file.
+
+The recording is not part of the repository. The tests make their own signals:
+an OFDM frame with frequency offset and noise for the receiver, encoded blocks for
+the two decoders.
+
+Not done: FM, DAB modes II to IV (only recognised as absent), the older MP2
+audio, conditional access.
 
 `dabfm.rs` answers commands of a separate tuner module and does not help.
 
