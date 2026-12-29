@@ -327,6 +327,13 @@ impl Default for RegisterFile {
 }
 
 impl RegisterFile {
+    /// Take one background kick; the trigger stays set while more are pending.
+    fn consume_background_kick(&mut self) {
+        if self.tr[0] & self.tr[1] & 2 == 0 { return; }
+        self.kicks = self.kicks.saturating_sub(1);
+        if self.kicks == 0 { self.tr[0] &= !2; }
+    }
+
     pub fn new() -> Self { Self::default() }
     pub fn tdef(&self, n: usize) -> Option<(u32, &'static Template)> { self.tdef_t[n].map(|t| (self.tdef_w[n], t)) }
     pub fn sp(&self) -> u32 { self.a0[0] }   // A0StP
@@ -459,6 +466,28 @@ mod fs2340_cpu_tests {
         cpu.active_thread = 0;
         assert_eq!(cpu.rd(U_D0, 15), Some(11));
         assert_eq!(cpu.rd(U_D0, 16), Some(55));
+    }
+
+    #[test]
+    fn fs2340_blocking_txstat_read_consumes_one_kick() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.wr(U_TR, 1, 2).unwrap();
+        assert!(cpu.kick_write(0x0480_0800, 2));
+        // MOV D0.4,TXSTAT
+        let read = 0xa301_1c20;
+        let tp = crate::isa::lookup(read).unwrap();
+        cpu.exec(read, 0x1000, tp).unwrap();
+        assert_eq!(cpu.rd(U_D0, 4), Some(0x0002_0002));
+        assert_eq!(cpu.rd(U_TR, 4), Some(0x0001_0002));
+        cpu.exec(read, 0x1000, tp).unwrap();
+        assert_eq!(cpu.rd(U_D0, 4), Some(0x0001_0002));
+        assert_eq!(cpu.rd(U_TR, 4), Some(0));
+        // With no kick left the read blocks and retries the same PC.
+        assert!(matches!(cpu.exec(read, 0x1000, tp).unwrap(), Flow::Jump(0x1000)));
+        assert!(cpu.threads[0].regs.waiting);
     }
 
     #[test]
@@ -3637,6 +3666,15 @@ impl MetaCpu {
                     r.ct[28] = (r.ct[28] & !0x0F00_0000) | (bit & 0xF) << 24;
                 }
                 let Some(v) = self.rd(su, sn) else { bail!("MOV from unit {}", su) };
+                // A blocking TXSTAT read consumes one background kick. No manual
+                // states this; it is inferred from firmware that never writes
+                // TXSTAT: the FS2340 start-up barriers (0x809114b8, 0x80912840)
+                // send one kick each and need one each, and the FS2026 loader
+                // discards a TXSTAT read before polling for a second kick.
+                // Other triggers keep their explicit write-1-to-clear ack.
+                if su == U_TR && sn == 0 && self.memory.fs2340 {
+                    self.active_regs().consume_background_kick();
+                }
                 if env_on!("METAEMU_TRACE_MOV") && pc < 0xE004_0000 {
                     eprintln!("[MOV] pc={:#x} insn={:08x} du={} dn={} su={} sn={} v={:#x}", pc, w, du, dn, su, sn, v);
                 }
