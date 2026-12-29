@@ -22,6 +22,11 @@
 //! BSSID 02:4D:45:4D:55:01. Behind it is the user-mode NAT
 //! of `metaemu-netbridge` (DHCP 10.0.2.15, gateway 10.0.2.2).
 //!
+//! The FS2340's 88W8977 speaks the same protocol with another register map
+//! (`SD8977`): 32 data ports, a separate command port, multi-port transfers and
+//! the extended scan. Its firmware download is skipped as well: the card
+//! reports its firmware as running.
+//!
 //! `METAEMU_TRACE_SD8782=1` logs registers, commands and frames.
 
 /// Host side of the WiFi interface (same trait as Ethernet).
@@ -566,6 +571,7 @@ impl Sd8782 {
             let mut rest = &data[..];
             for port in group {
                 let Some(len) = rest.first_chunk::<2>().map(|l| u16::from_le_bytes(*l) as usize) else { break };
+                if trace() { eprintln!("[{}] host write port {} ({}B, aggregated)", self.map.name, port, len); }
                 self.host_packet(port, rest);
                 rest = rest.get(len.max(1).next_multiple_of(BLOCK)..).unwrap_or(&[]);
             }
@@ -993,6 +999,19 @@ mod tests {
         let data = [tx(0, &frame(4, 60)), tx(0, &frame(5, 600)), tx(0, &frame(6, 60))].concat();
         write(&mut c, IO_PORT | 0x1000 | 2 << 8 | 31, &data);
         assert_eq!(*net.sent.lock().unwrap(), [frame(4, 60), frame(5, 600), frame(6, 60)]);
+    }
+
+    #[test]
+    fn sd8782_keeps_port_0_for_control_packets() {
+        let mut c = Sd8782::new();
+        let net = Arc::new(Net::default());
+        c.attach(net.clone());
+        c.associated = true;
+        net.to_card.lock().unwrap().extend((0..16).map(|i| frame(i, 60)));
+        c.poll_net();
+        assert_eq!((c.cmd52(false, 1, 0x04, 0), c.cmd52(false, 1, 0x05, 0)), (0xFE, 0xFF));
+        assert_eq!(read(&mut c, IO_PORT + 1, 256)[4 + 20], 0);
+        assert_eq!(c.ports[1].len(), 1); // the 16th frame wrapped to port 1
     }
 
     #[test]

@@ -511,7 +511,7 @@ impl EmulatorApp {
                     if self.load_hist.len() == HIST_LEN { self.load_hist.pop_front(); }
                     self.load_hist.push_back(LoadSample { t, load: load as f32, speed: speed as f32, th, emu_host, emu_wait, ui_host });
                     // Interfaces: WiFi association changes are logged with the time.
-                    let assoc = cpu.memory.get_peripheral(metaemu_core::peripherals::dw_mmc::DW_MMC_BASE).and_then(|p| {
+                    let assoc = cpu.memory.get_peripheral(metaemu_core::peripherals::dw_mmc::host_base(cpu.memory.fs2340)).and_then(|p| {
                         let mut g = p.try_lock().ok()?;
                         let h = g.as_any_mut().downcast_mut::<metaemu_core::peripherals::dw_mmc::DwMmc>()?;
                         h.sdio_dev.as_ref().map(|d| d.is_associated())
@@ -1216,6 +1216,10 @@ fn main() -> anyhow::Result<()> {
         app.keys.path = app.skin.as_ref().map(|s| s.path.clone());
         app.canvas.window_mut().set_title(&window_title(Some("Kenwood CR-ST100S")))?;
         app.image_name = modules.display().to_string();
+        if wifi && !no_wifi {
+            let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
+            metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+        }
         let res = app.run();
         app.emu.quit.store(true, Ordering::Release);
         if let Some(h) = app.emu_thread.take() { let _ = h.join(); }
@@ -1679,7 +1683,7 @@ OPTIONS
                 helper (Linux and Windows). Radio 10.0.2.15 (DHCP), gateway/DNS
                 10.0.2.2; connecting to 10.0.2.2 from the radio reaches the host's
                 127.0.0.1. Select "Wired" in the radio's network settings.
-  --wifi        connect the WiFi SDIO port (Marvell sd8782) to the host network
+  --wifi        connect the WiFi SDIO port (Marvell sd8782/sd8977) to the host network
                 instead of Ethernet. Same user-mode NAT virtual network; select
                 "Wireless" in the radio's network settings.
   --net-fwd <rule>  forward a host port to the radio (implies --net), repeatable:
