@@ -4427,17 +4427,13 @@ impl MetaCpu {
         let step: u32 = if dual { 8 } else { 4 };
         let au = if (dw >> 23) & 1 != 0 { U_A1 } else { U_A0 };
         let base_no = (dw >> 19) & 0xf;
-        let (base, off_no) = {
-            let r = self.active_regs_ref();
-            let a = if au == U_A1 { &r.a1 } else { &r.a0 };
-            (a[base_no as usize], (dw >> 14) & 0xf)
-        };
+        // Through `rd`: A0/A1.8-15 are shared between the threads.
+        let base = self.rd(au, base_no).unwrap_or(0);
         let desc = dual && unit1;
         let (addr, post): (u32, Option<(u32, i32)>) = if (dw >> 18) & 1 != 0 {
             (base, match (dw >> 14) & 3 { 1 => Some((base_no, step as i32)), 3 => Some((base_no, -(step as i32))), _ => None })
         } else {
-            let r = self.active_regs_ref();
-            let off = if au == U_A1 { r.a1[off_no as usize] } else { r.a0[off_no as usize] };
+            let off = self.rd(au, (dw >> 14) & 0xf).unwrap_or(0);
             (base, Some((base_no, off as i32)))
         };
         let out;
