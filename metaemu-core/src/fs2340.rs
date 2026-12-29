@@ -239,6 +239,9 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
     println!("[FS2340] chain {} ({}), modules={:?}", chain_index, chain.name, module_names);
     println!("[FS2340] loaded {loads} load(s) ({loaded_bytes} bytes), {fills} fill(s), {} setup write(s)",
         setup_writes.len());
+    if let Ok(list) = std::env::var("METAEMU_DAB_IQ") {
+        attach_dab_iq(&cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
+    }
     println!("[FS2340] type-3 words: {:08x?}", words);
     for &(t, entry, stack) in &selected {
         println!("[FS2340] starting T{} entry={:#010x} stack={:#010x}", t, entry, stack);
@@ -255,6 +258,15 @@ pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
     port.lock().unwrap().as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?
         .attach(MscDevice::new(folder.to_owned()));
     Ok(())
+}
+
+/// Let the DAB receiver hear recordings (unsigned 8-bit I/Q at 2.048 Msps), one
+/// per channel: `[FREQ_KHZ=]FILE`. Every other channel stays without a signal.
+pub fn attach_dab_iq(cpu: &MetaCpu, recordings: &[String]) -> Result<()> {
+    if recordings.is_empty() { return Ok(()); }
+    let port = cpu.memory.get_peripheral(crate::peripherals::fs2340_radio::MCP).context("this machine has no FS2340 radio")?;
+    let mut port = port.lock().unwrap();
+    crate::peripherals::fs2340_radio::attach_recordings(port.as_any_mut(), recordings)
 }
 
 /// Size of the picture returned by [`panel_rgb`].

@@ -12,13 +12,14 @@
 //!
 //! Inferred: the order of the events of one command, and the time they take.
 
+use super::fs2340_dab::{Receiver, Recording, Tuning, SAMPLE_RATE, SOFT_BITS};
 use super::{Peripheral, SystemIrqController};
-use crate::memory::Memory;
+use crate::memory::{Memory, GRAM_BASE, GRAM_SIZE};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-const MCP: u32 = 0x0200_1000;
+pub(crate) const MCP: u32 = 0x0200_1000;
 const SCP: u32 = 0x0204_1000;
 /// Where the MCP's data memory lies in the radio memory.
 const MCP_MAP: u32 = 0x0204_e800;
@@ -50,15 +51,24 @@ const ITEM_VIEW: u32 = 0x3500_0000;
 
 // Commands: code addresses of the DAB image.
 const PREPARE: u32 = 0xaa;
+const FIND_FRAME: u32 = 0xc9;
 const FIND_NULL_SYMBOL: u32 = 0xd0;
 const MEASURE_SPECTRUM: u32 = 0xd7;
+const RECEIVE: u32 = 0xe4;
+const FIND_CARRIERS: u32 = 0xf7;
 /// All commands. The others only need an acknowledgement here. Any other value
 /// is left alone: the FM code may use the item for something else.
-const COMMANDS: [u32; 10] = [PREPARE, 0xb9, 0xc2, 0xc9, FIND_NULL_SYMBOL, MEASURE_SPECTRUM, 0xe4, 0xf7, 0x101, 0x108];
+const COMMANDS: [u32; 10] = [PREPARE, 0xb9, 0xc2, FIND_FRAME, FIND_NULL_SYMBOL, MEASURE_SPECTRUM, RECEIVE, FIND_CARRIERS, 0x101, 0x108];
 
 // Events.
+const LOGICAL_FRAME: u32 = 1;
+const FREQUENCY: u32 = 2;
 const NULL_SYMBOL: u32 = 3;
 const ACKNOWLEDGE: u32 = 4;
+const SYMBOL_STORED: u32 = 5;
+const TIMING: u32 = 6;
+const CARRIERS: u32 = 7;
+const FRAME_FOUND: u32 = 8;
 const PREPARED: u32 = 9;
 const SPECTRUM: u32 = 10;
 
@@ -82,7 +92,75 @@ const GAIN_MEASURED: u32 = 1 << 31;
 /// Input clock of the SCP, nominal. The real one follows the tuner PLL.
 const SCP_CLOCK_HZ: u64 = 9_741_000;
 
+// MCP data items used in reception.
+/// Symbols per frame and length of the last one minus 2048, for one frame:
+/// 0x4102 is -1 when nothing is pending. After it the next three count again.
+const FRAME_SYMBOLS_ONCE: u32 = 0x402c;
+const FRAME_SKIP_ONCE: u32 = 0x4102;
+const FRAME_SYMBOLS: u32 = 0x4103;
+const FRAME_SKIP: u32 = 0x4101;
+/// Samples kept of a symbol: with or without its guard interval.
+const FRAME_KEEP: u32 = 0x404b;
+/// Where the 16 FIC and the 16 MSC streams of soft bits go: radio memory items.
+const FIC_STREAMS: u32 = 0x409c;
+const MSC_STREAMS: u32 = 0x40ac;
+/// Start and end of the MSC ring, and the length of a row.
+const MSC_RING: u32 = 0x40fc;
+/// Two copies of the capacity unit bitmap (54 words) and of the symbol flags
+/// (144); 0x19817 and 0x19816 hold the offset of the copy in use.
+const UNIT_BITMAP: u32 = 0x1_9064;
+const UNIT_BITMAP_OFFSET: u32 = 0x1_9817;
+const SYMBOL_FLAGS: u32 = 0x1_96e9;
+const SYMBOL_FLAGS_OFFSET: u32 = 0x1_9816;
+/// Logical frame counter, and the count at which the copies change.
+const FRAME_COUNT: u32 = 0x1_9813;
+const SWITCH_COUNT: u32 = 0x1_9815;
+const STREAMS: usize = 16;
+// Symbol flags.
+const STORE: u32 = 2;
+const NOTIFY: u32 = 4;
+const LAST_OF_FRAME: u32 = 8;
+
+/// The first FIC symbol, the first MSC symbol, and the symbols per logical frame.
+const FIRST_FIC: usize = 2;
+const FIRST_MSC: usize = 5;
+const MSC_SYMBOLS: usize = 18;
+/// Soft bits are in memory two symbols after their symbol: the numbers the
+/// firmware waits for (b7036df8) say so.
+const LATENCY: usize = 2;
+/// Counters of the firmware run modulo 5000, as those of the FIC.
+const FRAME_COUNT_LIMIT: i32 = 5000;
+
+// Tuner registers, in the window of the key ladder's converter.
+const VCO: u32 = 0x0201_7304;
+const LO_DIVIDER: u32 = 0x0201_7324;
+const CRYSTAL_HZ: f64 = 38_400_000.0;
+/// SCP: mixer frequency and resampling ratio, each a high and a low part.
+const MIXER: usize = 0x100 / 4;
+const RATIO: usize = 0x120 / 4;
+/// Symbol number of the frame timer.
+const SYMBOL_COUNT: usize = 0x16c / 4;
+
+/// What the replacement of the MCP code works on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Task { #[default] Idle, FindNull(u64), Spectrum(u64), FindFrame(u64), FindCarriers, Receive }
+
+/// Soft bits of one symbol on their way to the radio memory.
+struct Pending { due: usize, symbol: usize, soft: Box<[i8; SOFT_BITS]>, bitmap: u32 }
+
+#[derive(Default)]
+struct Reception {
+    receiver: Receiver,
+    task: Task,
+    /// The frame timer runs: a frame was found.
+    timed: bool,
+    /// FIND_CARRIERS and RECEIVE begin with a whole frame.
+    in_frame: bool,
+    pending: VecDeque<Pending>,
+}
+
 struct Radio {
+    reception: Option<Reception>,
     mcp: [u32; 0x100],
     scp: [u32; 0x100],
     map: [u32; 0x10],
@@ -151,6 +229,201 @@ impl Radio {
         }
     }
 
+    /// Receive frequency and rate from the registers (docs, "DAB and FM").
+    fn tuning(&self, memory: &Memory) -> Tuning {
+        let (vco, divider) = (memory.read32(VCO).unwrap_or(0), memory.read32(LO_DIVIDER).unwrap_or(0) & 0x7ff);
+        let reference = CRYSTAL_HZ / f64::from((vco >> 28 & 3) + 1);
+        let vco = reference * (f64::from(128 + (vco & 0x7f)) + f64::from(vco >> 8 & 0x3_ffff) / f64::from(1 << 18));
+        let clock = vco / 320.0;
+        // Bits 31:29 of the first register and, signed, bits 31:8 of the second.
+        let parts = |register: usize| i64::from(self.scp[register] >> 29) * (1 << 23) + i64::from(self.scp[register + 1] as i32 >> 8);
+        let mixer = ((parts(MIXER) << 38) >> 38) as f64 / f64::from(1 << 26) * clock;
+        let ratio = parts(RATIO) as f64 / f64::from(1 << 24);
+        Tuning { hz: vco / f64::from(divider.max(1)) + mixer, step: SAMPLE_RATE * 6.0 * ratio / clock }
+    }
+
+    fn get(&self, memory: &Memory, item: u32) -> i32 { memory.read32(self.item(item)).unwrap_or(0) as i32 }
+
+    fn put(&self, memory: &mut Memory, item: u32, value: i32) -> anyhow::Result<()> {
+        Ok(memory.write32(self.item(item), value as u32)?)
+    }
+
+    /// Take over a command if the tuned channel has a signal.
+    fn start(&mut self, reception: &mut Reception, memory: &Memory, now: u64, command: u32) -> bool {
+        if !reception.receiver.tune(self.tuning(memory)) {
+            (reception.task, reception.timed) = (Task::Idle, false);
+            return false;
+        }
+        let task = match command {
+            FIND_NULL_SYMBOL => Task::FindNull(now + FRAME_US),
+            MEASURE_SPECTRUM => Task::Spectrum(now + SPECTRUM_US),
+            FIND_FRAME => {
+                reception.receiver.start_grid(now);
+                Task::FindFrame(now + 2 * FRAME_US)
+            }
+            FIND_CARRIERS => Task::FindCarriers,
+            RECEIVE => Task::Receive,
+            PREPARE => return false,
+            _ => Task::Idle,
+        };
+        if matches!(task, Task::FindNull(_) | Task::Spectrum(_)) { reception.timed = false; }
+        reception.task = task;
+        reception.in_frame = false;
+        reception.pending.clear();
+        if task == Task::Idle { return false; }
+        self.events.push_back((now + HANDSHAKE_US, ACKNOWLEDGE, 0));
+        true
+    }
+
+    fn run(&mut self, reception: &mut Reception, memory: &mut Memory) -> anyhow::Result<()> {
+        let now = memory.now_us;
+        match reception.task {
+            Task::FindNull(due) if due <= now => {
+                // The length of a symbol tells the transmission mode.
+                let length = (self.get(memory, 0x1_b6b5) as usize & 0xffff) / 2;
+                let (useful, guard) = [(2048, 504), (512, 126), (256, 63), (1024, 252)].into_iter()
+                    .find(|(useful, guard)| useful + guard == length).unwrap_or((2048, 504));
+                let correlation = reception.receiver.guard_correlation(now, useful, guard, self.tuning(memory));
+                log::debug!("DAB: symbol length {length}, correlation {correlation:.4}");
+                self.post(memory, NULL_SYMBOL, (correlation * 32767.0) as u32)?;
+                reception.task = Task::Idle;
+            }
+            Task::Spectrum(due) if due <= now => {
+                let (share, carrier) = reception.receiver.strongest_bin(now, self.tuning(memory));
+                self.put(memory, 0x1_b66a, (carrier * 32) & 0xffff)?;
+                self.post(memory, SPECTRUM, (f64::from(FLAT_SPECTRUM) * (1.0 - share)) as u32)?;
+                reception.task = Task::Idle;
+            }
+            Task::FindFrame(due) if due <= now => {
+                // The constants of the firmware (e28b9a30, e28b9a44).
+                let steps = reception.receiver.align(now, self.tuning(memory), |steps| if steps < 5 { 1528 } else { 1632 });
+                log::debug!("DAB: frame found, {steps} symbols on");
+                self.post(memory, FRAME_FOUND, steps as u32)?;
+                reception.task = Task::Idle;
+                reception.timed = true;
+            }
+            _ => {}
+        }
+        while reception.timed && reception.receiver.window_end_us() <= now {
+            self.symbol(reception, memory)?;
+        }
+        Ok(())
+    }
+
+    /// The next symbol is complete.
+    fn symbol(&mut self, reception: &mut Reception, memory: &mut Memory) -> anyhow::Result<()> {
+        let tuning = self.tuning(memory);
+        if !reception.receiver.tune(tuning) { reception.timed = false; return Ok(()); }
+        let index = reception.receiver.index();
+        if index == 0 { reception.in_frame = true; }
+        let mut frame_end = 0;
+        if index == 76 {
+            let (symbols, once) = (self.get(memory, FRAME_SYMBOLS), self.get(memory, FRAME_SKIP_ONCE));
+            let (length, extra) = if once == -1 { (self.get(memory, FRAME_KEEP) + self.get(memory, FRAME_SKIP), 0) } else {
+                (2048 + once, self.get(memory, FRAME_SYMBOLS_ONCE) - symbols)
+            };
+            frame_end = (extra * 2552 + length).max(0) as usize;
+            self.put(memory, FRAME_SKIP_ONCE, -1)?;
+            self.put(memory, FRAME_SYMBOLS_ONCE, symbols)?;
+        }
+        let receive = reception.in_frame && reception.task == Task::Receive;
+        let symbol = reception.receiver.next_symbol(tuning, receive, frame_end);
+        self.scp[SYMBOL_COUNT] = (reception.receiver.index() as u32) << 8;
+        if reception.in_frame && reception.task == Task::FindCarriers && symbol.index == 1 {
+            let offset = reception.receiver.carrier_offset(tuning);
+            log::debug!("DAB: carrier offset {offset:?} at {:.0} Hz, step {:.7}", tuning.hz, tuning.step);
+            // A signal half way between two carriers must not go back and forth.
+            let value = offset.map_or(0x7f_ffff, |o| if o.abs() < 0.6 { 0 } else { o.round() as i32 });
+            self.post(memory, CARRIERS, value as u32)?;
+        }
+        if !receive { return Ok(()); }
+
+        while reception.pending.front().is_some_and(|p| p.due == symbol.index) {
+            let pending = reception.pending.pop_front().unwrap();
+            self.store(memory, &pending)?;
+        }
+        let due = (symbol.index + LATENCY) % 77;
+        if symbol.index < FIRST_MSC {
+            if let Some(soft) = symbol.soft {
+                reception.pending.push_back(Pending { due, symbol: symbol.index, soft, bitmap: 0 });
+            }
+        } else {
+            let position = (symbol.index - FIRST_MSC) % MSC_SYMBOLS;
+            let flags = self.get(memory, SYMBOL_FLAGS + self.get(memory, SYMBOL_FLAGS_OFFSET) as u32 + position as u32) as u32;
+            let bitmap = if flags & STORE != 0 { UNIT_BITMAP + self.get(memory, UNIT_BITMAP_OFFSET) as u32 } else { 0 };
+            if let Some(soft) = symbol.soft {
+                reception.pending.push_back(Pending { due, symbol: symbol.index, soft, bitmap });
+            }
+            if flags & NOTIFY != 0 { self.post(memory, SYMBOL_STORED, symbol.index as u32)?; }
+            if flags & LAST_OF_FRAME != 0 {
+                // Before the first frame it is -1, in 16 bits.
+                let count = (self.get(memory, FRAME_COUNT) as i16 as i32 + 1) % FRAME_COUNT_LIMIT;
+                self.put(memory, FRAME_COUNT, count)?;
+                if count == self.get(memory, SWITCH_COUNT) {
+                    for (offset, size) in [(SYMBOL_FLAGS_OFFSET, 0x90), (UNIT_BITMAP_OFFSET, 0x36)] {
+                        let other = size - self.get(memory, offset);
+                        self.put(memory, offset, other)?;
+                    }
+                }
+                self.post(memory, LOGICAL_FRAME, count as u32)?;
+            }
+        }
+        if symbol.index == 1 {
+            // Symbols 75 and 76 are stored in the next frame.
+            self.post(memory, SYMBOL_STORED, 1)?;
+            // Early, so that the correction still changes the end of this frame.
+            self.post(memory, TIMING, reception.receiver.late() as u32)?;
+        }
+        if symbol.index == 76 {
+            let carriers = reception.receiver.residual_offset();
+            log::debug!("DAB: {carriers:+.3} carriers, {:+} samples, rate {:+.1} ppm", reception.receiver.late(), (tuning.step - 1.0) * 1e6);
+            self.post(memory, FREQUENCY, (carriers * 32768.0) as i32 as u32)?;
+        }
+        Ok(())
+    }
+
+    /// Sort the soft bits of a symbol into their 16 streams. Bit i of a logical
+    /// frame (or of the FIC) goes to stream i modulo 16. The time deinterleaver
+    /// is a ring of rows: each stream has its own, one further every frame.
+    fn store(&mut self, memory: &mut Memory, pending: &Pending) -> anyhow::Result<()> {
+        let fic = pending.symbol < FIRST_MSC;
+        let streams: [usize; STREAMS] = std::array::from_fn(|i| {
+            self.get(memory, if fic { FIC_STREAMS } else { MSC_STREAMS } + i as u32) as usize
+        });
+        if fic {
+            let gram = memory.get_slice_mut(GRAM_BASE, GRAM_SIZE as usize)?;
+            for (i, &bit) in ((pending.symbol - FIRST_FIC) * SOFT_BITS..).zip(pending.soft.iter()) {
+                write_soft_bit(gram, 6 * streams[i % STREAMS] + i / STREAMS, bit);
+            }
+            return Ok(());
+        }
+        let position = (pending.symbol - FIRST_MSC) % MSC_SYMBOLS;
+        let [start, end, row] = [0, 1, 2].map(|i| self.get(memory, MSC_RING + i));
+        if pending.bitmap != 0 {
+            let chosen: Vec<bool> = (0..864).map(|u| {
+                self.get(memory, pending.bitmap + u / 16) >> (15 - u % 16) & 1 != 0
+            }).collect();
+            // Only the chosen capacity units, of 64 bits, are kept.
+            let first = position * SOFT_BITS / 64;
+            let mut place = chosen[..first].iter().filter(|c| **c).count();
+            let gram = memory.get_slice_mut(GRAM_BASE, GRAM_SIZE as usize)?;
+            for (_, bits) in chosen[first..].iter().zip(pending.soft.chunks_exact(64)).filter(|(c, _)| **c) {
+                for (i, &bit) in bits.iter().enumerate() {
+                    let at = 4 * place + i / STREAMS;
+                    if at < 6 * row as usize { write_soft_bit(gram, 6 * streams[i % STREAMS] + at, bit); }
+                }
+                place += 1;
+            }
+        }
+        if position == MSC_SYMBOLS - 1 {
+            for (i, stream) in streams.into_iter().enumerate() {
+                let next = stream as i32 + row;
+                self.put(memory, MSC_STREAMS + i as u32, if next >= end { next - end + start } else { next })?;
+            }
+        }
+        Ok(())
+    }
+
     fn post(&mut self, memory: &mut Memory, code: u32, value: u32) -> anyhow::Result<()> {
         let write = self.item(RING_WRITE);
         let index = memory.read32(write)? % RING_SIZE;
@@ -170,12 +443,19 @@ impl Radio {
                 memory.write32(mailbox, 0)?;
                 // A new command replaces the one in progress.
                 self.events.retain(|e| e.1 == ACKNOWLEDGE);
-                self.command(now, command);
+                let mut reception = self.reception.take();
+                if !reception.as_mut().is_some_and(|r| self.start(r, memory, now, command)) { self.command(now, command); }
+                self.reception = reception;
             }
             while let Some(&(due, code, value)) = self.events.front() {
                 if due > now { break; }
                 self.events.pop_front();
                 self.post(memory, code, value)?;
+            }
+            if let Some(mut reception) = self.reception.take() {
+                let result = self.run(&mut reception, memory);
+                self.reception = Some(reception);
+                result?;
             }
         }
         if self.scp[SCP_ENABLE] & GAIN_MEASURED == 0 {
@@ -185,10 +465,22 @@ impl Radio {
             let samples = u64::from(self.scp[GAIN_WINDOW] >> 14) + 1;
             self.gain_due = Some(now + (samples * 1_000_000 / SCP_CLOCK_HZ).max(100));
         }
-        memory.next_radio_us = self.events.front().map(|e| e.0).into_iter().chain(self.gain_due).min();
+        let received = self.reception.as_ref().and_then(|r| match r.task {
+            Task::FindNull(due) | Task::Spectrum(due) | Task::FindFrame(due) => Some(due),
+            _ => r.timed.then(|| r.receiver.window_end_us()),
+        });
+        memory.next_radio_us = self.events.front().map(|e| e.0).into_iter().chain(self.gain_due).chain(received).min();
         self.update_irq();
         Ok(())
     }
+}
+
+/// The packing of the soft bits is inferred: 4 bits each, from the size of the
+/// buffers, six to an item. Order (first in the highest bits) and sign (two's
+/// complement, positive for 0) only have to agree with the error corrector.
+pub(crate) fn write_soft_bit(gram: &mut [u8], index: usize, value: i8) {
+    let (byte, shift) = (index / 6 * 3 + 2 - index % 6 / 2, 4 * (1 - index % 2));
+    if let Some(byte) = gram.get_mut(byte) { *byte = *byte & !(0xf << shift) | (value as u8 & 0xf) << shift; }
 }
 
 /// Register window of one part of the receiver.
@@ -206,11 +498,22 @@ impl Fs2340RadioPort {
             events: VecDeque::new(),
             gain_due: None,
             irq,
+            reception: None,
         }));
         [MCP, SCP, MCP_MAP].map(|base| {
             Arc::new(Mutex::new(Self { base, radio: radio.clone() })) as Arc<Mutex<dyn Peripheral>>
         })
     }
+}
+
+/// Give the DAB receiver recordings: `[FREQ_KHZ=]FILE` each.
+pub(crate) fn attach_recordings(port: &mut dyn Any, specs: &[String]) -> anyhow::Result<()> {
+    let port = port.downcast_mut::<Fs2340RadioPort>().ok_or_else(|| anyhow::anyhow!("this machine has no FS2340 radio"))?;
+    let mut radio = port.radio.lock().unwrap();
+    for spec in specs {
+        radio.reception.get_or_insert_default().receiver.add(Recording::open(spec)?);
+    }
+    Ok(())
 }
 
 impl Peripheral for Fs2340RadioPort {

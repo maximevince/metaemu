@@ -561,6 +561,12 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         audio_wav: Option<PathBuf>,
 
+        /// Recording the DAB receiver hears on its channel (repeatable):
+        /// unsigned 8-bit I/Q at 2.048 Msps, as from rtl_sdr. The frequency may
+        /// be part of the name (12A-223936kHz.cu8). Also METAEMU_DAB_IQ, separated by commas
+        #[arg(long, value_name = "[FREQ_KHZ=]FILE")]
+        dab_iq: Vec<String>,
+
         /// Chain index to load (default 0 = resident application chain)
         #[arg(long, default_value_t = 0)]
         chain: usize,
@@ -629,10 +635,11 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::ExportGhidra { update, out } => metaemu_core::ghidra_export::export(&UpdateImage::open(&update)?, &out),
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, dab_iq, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             let cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
+            metaemu_core::fs2340::attach_dab_iq(&cpu, &dab_iq)?;
             if wifi || !net_fwd.is_empty() {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
                 metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
