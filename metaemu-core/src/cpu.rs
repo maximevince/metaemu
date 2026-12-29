@@ -1174,31 +1174,7 @@ impl MetaCpu {
         let first = read_hw(&self.memory, linear)?;
         let words = crate::isa::minim::instruction_words(first);
         let second = if words == 2 { Some(read_hw(&self.memory, linear.wrapping_add(2))?) } else { None };
-        let decoded = second.and_then(|second| {
-            let prefix = u32::from(first);
-            let core = u32::from(second);
-            // Extended ANDcc/ORcc/XORcc with operand replacement (HTP TRM
-            // 3.3.13/39/59). Match before the old table's broader logic row.
-            if prefix & 0xe000 == 0xe000 && core & 0x0c01 == 0x0401
-                && matches!(core >> 12, 2..=4)
-            {
-                let flags = (prefix & 0x1000) << 15;
-                let unit = (core & 0x0200) << 15;
-                let dest = ((prefix >> 8) & 15) << 19;
-                let source1 = ((prefix >> 5) & 7) << 14;
-                let source2 = (prefix & 31) << 9;
-                return Some(((core & 0xf000) << 16 | 0x0400_0000 | flags | unit
-                    | dest | source1 | source2 | (core & 0x01ff), 2));
-            }
-            if first & 0xff00 == 0xb300 && core & 0xc201 == 0x4201 {
-                // Long MOVTT uses the unit-to-unit register fields. Model the
-                // register transfer without emitting a hardware trace record.
-                let source = u32::from((first >> 4) & 15);
-                let dest = u32::from(first & 15);
-                return Some((0xa300_0000 | (source << 19) | (dest << 14) | (core & 0x3dfe), 2));
-            }
-            None
-        }).or_else(|| crate::isa::minim::decode(first, second));
+        let decoded = crate::isa::minim::decode_htp(first, second);
         let Some((core, n)) = decoded else {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
