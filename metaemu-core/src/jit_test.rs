@@ -225,3 +225,152 @@ fn jit_fuzz_sequences() {
     eprintln!("sequences {per}, complete {} ({insns} insns in full traces), bad {bad}", tally.1);
     assert_eq!(bad, 0);
 }
+
+/// FS2340: random code through the native driver and through the interpreter
+/// alone must end in the same machine, time and all. Runs on thread 1, so that
+/// the registers shared with thread 0 are told apart.
+/// Reads TXSTAT: always interpreted.
+const STOP: u32 = 0xa300_1c20;
+struct Machine { regs: [Snap; 2], count: [u64; 7], code: Vec<u32> }
+
+fn fs2340_cpu() -> MetaCpu {
+    let mut m = Memory::new();
+    m.fs2340 = true;
+    m.add_region(MemRegion::ram(CODE & 0x7fff_ffff, 0x1000, "code".into()));
+    m.add_region(MemRegion::ram(DATA & 0x7fff_ffff, DLEN as usize as _, "data".into()));
+    let mut c = MetaCpu::new(m, Arc::new(Mutex::new(crate::peripherals::SystemIrqController::new_fs2340())));
+    c.start_fs2340(&[(1, CODE, 0)]);
+    c.jit_hot_min = u16::MAX;
+    c.hle.next_scan = u64::MAX;
+    c.hle.pc_bits = vec![0; 1024];
+    c
+}
+
+fn machine(c: &mut MetaCpu) -> Machine {
+    let regs = [0u8, 1].map(|t| { c.active_thread = t; snap(c) });
+    c.active_thread = 1;
+    // The code too: transfers sometimes write over it.
+    let code = (0..0x400).map(|i| c.memory.read32(CODE + 4 * i).unwrap()).collect();
+    Machine { code, regs, count: [c.instruction_count, c.cycle_count, c.slice_left as u64, c.cycle_frac as u64, c.pending_cycles as u64, c.thread_cycles[1], c.idle_us] }
+}
+
+fn set_machine(c: &mut MetaCpu, m: &Machine) {
+    for t in [0u8, 1] { c.active_thread = t; *c.active_regs() = m.regs[t as usize].regs.clone(); }
+    restore(c, &m.regs[1]);
+    for (i, w) in m.code.iter().enumerate() {
+        let a = CODE + 4 * i as u32;
+        if c.memory.read32(a).unwrap() != *w { c.memory.write32(a, *w).unwrap(); }
+    }
+    let n = m.count;
+    (c.instruction_count, c.cycle_count, c.slice_left, c.cycle_frac, c.pending_cycles, c.thread_cycles[1], c.idle_us) =
+        (n[0], n[1], n[2] as u32, n[3] as u32, n[4] as u32, n[5], n[6]);
+    c.hw_lock = None;
+}
+
+/// Up to `limit` instructions from CODE while the PC stays in the code; false
+/// when one faults.
+fn fs2340_go(c: &mut MetaCpu, native: bool, limit: u64, end: u32, by_native: &mut u64) -> bool {
+    let from = c.instruction_count;
+    c.mmio_regs.clear();
+    while c.instruction_count - from < limit {
+        let pc = c.threads[1].regs.pc;
+        if !(CODE..end).contains(&pc) || pc & 3 != 0 { break; }
+        if c.instruction_count != from { c.step_prologue(); }
+        let pc = c.threads[1].regs.pc;
+        let ic = c.instruction_count;
+        if native {
+            match c.f2_native(1) {
+                Ok(Some(StopReason::None)) => { *by_native += c.instruction_count - ic; continue; }
+                Ok(None) => {}
+                _ => return false,
+            }
+        }
+        let line = match c.fs2340_line(pc) { Some(l) => l, None => match c.fs2340_fetch_line(pc) { Ok(l) => l, Err(_) => return false } };
+        let Some(tp) = line.tpl else { return false };
+        c.cur_pc_width = line.width;
+        if !matches!(c.fs2340_exec(1, pc, &line, tp), Ok(StopReason::None)) { return false; }
+    }
+    true
+}
+
+#[test]
+fn jit_fuzz_fs2340() {
+    let mut g = Rng(env_n("METAEMU_FUZZ_SEED", 0x0f52_3400_c0de_0001));
+    let cases = env_n("METAEMU_FUZZ_N", 4000) * 5;
+    let defs = definitions(&mut g);
+    let mut by: HashMap<(Enc, InsnType), Vec<&'static Template>> = HashMap::new();
+    for t in OPTAB.iter().filter(|t| matches!(t.ty, InsnType::Gp | InsnType::Dsp)) { by.entry((t.enc, t.ty)).or_default().push(t); }
+    let mut keys: Vec<_> = by.keys().copied().collect();
+    keys.sort_by_key(|k| format!("{k:?}"));
+    assert_eq!(crate::isa::lookup(STOP).map(|t| jit_class(STOP, t)), Some(JitClass::Sync));
+    let mut c = fs2340_cpu();
+    let (mut bad, mut insns, mut by_native, mut faults, mut rewritten) = (0, 0u64, 0u64, 0, 0);
+    for case in 0..cases {
+        if case % 2000 == 0 { c = fs2340_cpu(); }
+        let len = 1 + g.below(12) as usize;
+        let mut words = Vec::new();
+        while words.len() < len {
+            let ts = &by[&keys[g.below(keys.len() as u32) as usize]];
+            let t = ts[g.below(ts.len() as u32) as usize];
+            let mut w = t.opc | (g.n() & !t.mask);
+            if t.enc == Enc::Dalu && g.below(3) == 0 { w = defs[g.below(600) as usize].0; }
+            // Branches mostly within the code, some onto its start.
+            if t.enc == Enc::Branch {
+                let to = if g.below(2) == 0 { 0 } else { g.below(len as u32 + 1) as i32 } - words.len() as i32;
+                w = w & !(0x7ffff << 5) | (to as u32 & 0x7ffff) << 5;
+            }
+            let Some(tp) = crate::isa::lookup(w) else { continue };
+            if !matches!(tp.ty, InsnType::Gp | InsnType::Dsp) || !native_form(w, tp) && jit_class(w, tp) == JitClass::Sync { continue; }
+            words.push(w);
+        }
+        // Ends where no trace goes on.
+        for (i, w) in words.iter().chain([&STOP]).enumerate() { c.memory.write32(CODE + 4 * i as u32, *w).unwrap(); }
+        for t in [0u8, 1] {
+            c.active_thread = t;
+            randomise(&mut c, &mut g, &defs);
+            let r = c.active_regs();
+            (r.pc, r.pcx, r.istat, r.waiting) = (CODE, CODE, g.below(2) == 0, false);
+            r.ct[29] = 0;
+            // Timers: off, far, or about to expire.
+            for n in [4, 13] { r.ct[n] = [0, (-100_000i32) as u32, (-(g.below(40) as i32)) as u32][g.below(3) as usize]; }
+            // A hardware loop on some part of the code, or on all of it.
+            if g.below(2) == 0 {
+                let (a, b) = if g.below(2) == 0 { (0, len as u32 - 1) } else { let b = g.below(len as u32); (g.below(b + 1), b) };
+                let n = [5, 8][g.below(2) as usize];
+                (r.ct[n], r.ct[n + 1], r.ct[n + 2]) = (CODE + 4 * a, CODE + 4 * b, g.below(20));
+            }
+        }
+        c.active_thread = 1;
+        c.hw_lock = None;
+        c.instruction_count = 1 + g.below(200) as u64;
+        c.cycle_count = g.below(1 << 20) as u64;
+        (c.slice_left, c.cycle_frac, c.pending_cycles) = (g.below(64), g.below(c.cpu_mhz), 1 + g.below(3));
+        let s0 = machine(&mut c);
+        let end = CODE + 4 * len as u32;
+        let limit = 1 + g.below(90) as u64;
+        c.f2_test_build(CODE);
+        let ok = fs2340_go(&mut c, true, limit, end, &mut by_native);
+        let nat = machine(&mut c);
+        let ran = nat.count[0] - s0.count[0];
+        set_machine(&mut c, &s0);
+        // The native run may pass `limit` within its last window.
+        let mut none = 0;
+        let ok2 = fs2340_go(&mut c, false, if ok { ran } else { limit + 64 }, end, &mut none);
+        let int = machine(&mut c);
+        insns += ran;
+        if !ok && !ok2 { faults += 1; }
+        let mut d = Vec::new();
+        if ok != ok2 { d.push(format!("fault int={} jit={}", !ok2, !ok)); }
+        if int.count != nat.count { d.push(format!("counters int={:?} jit={:?}", int.count, nat.count)); }
+        for t in 0..2 { d.extend(diff(&int.regs[t], &nat.regs[t]).into_iter().map(|e| format!("T{t} {e}"))); }
+        if int.code != nat.code { d.push("CODE".into()); }
+        if int.code != s0.code { rewritten += 1; }
+        if !d.is_empty() {
+            bad += 1;
+            if bad <= 8 { eprintln!("BAD case {case} after {ran}: {} :: {}", describe(&words), d.join("; ").chars().take(500).collect::<String>()); }
+        }
+    }
+    eprintln!("fs2340: {cases} cases, {insns} insns, {by_native} native, {faults} end in a fault, {rewritten} write their code, bad {bad}");
+    assert!(by_native * 2 > insns, "native code hardly ran");
+    assert_eq!(bad, 0);
+}
