@@ -154,7 +154,8 @@ struct Cmd53Xfer {
 pub struct Sd8782 {
     f0_regs: Vec<u8>,
     f1_regs: Vec<u8>,
-    f2_regs: Vec<u8>,
+    /// Function 2, on cards that announce it.
+    bt: Option<super::fs2340_bt::BtFunction>,
     /// Packets waiting on each read port (complete SDIO packets).
     ports: [std::collections::VecDeque<Vec<u8>>; MAX_PORTS + 1],
     map: &'static RegMap,
@@ -198,7 +199,7 @@ impl Sd8782 {
         let mut w = Self {
             f0_regs: vec![0; 512],
             f1_regs: vec![0; 256],
-            f2_regs: vec![0; 256],
+            bt: (map.functions >= 2).then(super::fs2340_bt::BtFunction::new),
             ports: std::array::from_fn(|_| Default::default()),
             map,
             next_rd_port: 1,
@@ -236,10 +237,7 @@ impl Sd8782 {
         let io = IO_PORT.to_le_bytes();
         self.f1_regs[self.map.io_port..self.map.io_port + 3].copy_from_slice(&io[..3]);
         self.f1_regs[self.map.wr_bitmap..self.map.wr_bitmap + self.map.bitmap_len].fill(0xFF);
-        // Function 2: Bluetooth, sharing the combo firmware that already runs.
-        self.f2_regs.iter_mut().for_each(|b| *b = 0);
-        self.f2_regs[self.map.fw_status] = FW_READY as u8;
-        self.f2_regs[self.map.fw_status + 1] = (FW_READY >> 8) as u8;
+        if let Some(bt) = &mut self.bt { bt.reset(); }
         for q in self.ports.iter_mut() { q.clear(); }
         self.next_rd_port = 1;
         self.associated = false;
@@ -321,6 +319,7 @@ impl Sd8782 {
     /// Advance the card's clock by one host bus poll.
     pub fn tick(&mut self, now_us: u64) {
         self.now_us = now_us;
+        if let Some(bt) = &mut self.bt { bt.tick(now_us); }
         if self.upld_deadline.is_some_and(|d| now_us >= d) {
             self.upld_deadline = None;
             let up_ld = self.up_ld_bits();
@@ -371,7 +370,7 @@ impl Sd8782 {
     fn reg_read(&mut self, func: u8, addr: usize) -> u8 {
         let v = match func {
             // CCCR interrupt pending: bit n = function n.
-            0 if addr == 0x05 => u8::from(self.interrupt_pending()) << 1,
+            0 if addr == 0x05 => u8::from(self.interrupt_pending()) << 1 | u8::from(self.bt_interrupt()) << 2,
             // I/O ready follows I/O enable for every function present.
             0 if addr == 0x03 => self.f0_regs[3] | self.f0_regs[2] & ((2u8 << self.map.functions) - 2),
             0 => *self.f0_regs.get(addr).unwrap_or(&0),
@@ -384,7 +383,7 @@ impl Sd8782 {
                 }
                 v
             }
-            2 if self.map.functions >= 2 => *self.f2_regs.get(addr).unwrap_or(&0xFF),
+            2 => self.bt.as_mut().map_or(0xFF, |bt| bt.read(addr)),
             _ => 0xFF,
         };
         if trace() && func >= 1 && addr != self.map.card_status { eprintln!("[{}] F{} read @{:#04x} = {:#04x}", self.map.name, func, addr, v); }
@@ -412,7 +411,7 @@ impl Sd8782 {
                 }
                 self.update_irq();
             }
-            2 if addr < self.f2_regs.len() && !(self.map.fw_status..self.map.fw_status + 2).contains(&addr) => self.f2_regs[addr] = val,
+            2 => if let Some(bt) = &mut self.bt { bt.write(addr, val) },
             _ => {}
         }
     }
@@ -437,6 +436,7 @@ impl Sd8782 {
         let Some(x) = self.xfer.as_ref() else { return vec![0xFF; total] };
         if x.write { return vec![0xFF; total]; }
         let (func, addr, op_inc) = (x.func, x.addr, x.op_inc);
+        if let (2, Some(bt)) = (func, &mut self.bt) { return bt.read_block(addr, total); }
         if func == 1 {
             if let Some(port) = self.port_of(addr) {
                 let mut out = match self.ports[port].pop_front() {
@@ -492,6 +492,7 @@ impl Sd8782 {
         let Some(x) = self.xfer.take() else { return };
         if !write || !x.write { return; }
         let data = x.write_buf;
+        if let (2, Some(bt)) = (func, &mut self.bt) { return bt.write_block(addr, &data); }
         if func == 1 {
             if let Some(port) = self.port_of(addr) {
                 self.host_packet(port, &data);
@@ -517,9 +518,14 @@ impl Sd8782 {
     pub(crate) fn functions(&self) -> u8 { self.map.functions }
 
     /// Level of the card's interrupt output, gated by the CCCR master and
-    /// function-1 interrupt enables.
+    /// per-function interrupt enables.
     pub(crate) fn interrupt_output(&self) -> bool {
-        self.f0_regs[0x04] & 3 == 3 && self.interrupt_pending()
+        let pending = u8::from(self.interrupt_pending()) << 1 | u8::from(self.bt_interrupt()) << 2;
+        self.f0_regs[0x04] & 1 != 0 && self.f0_regs[0x04] & pending != 0
+    }
+
+    fn bt_interrupt(&self) -> bool {
+        self.bt.as_ref().is_some_and(|bt| bt.interrupt_pending())
     }
 
     // ---- packets from the host -------------------------------------------------
