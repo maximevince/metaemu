@@ -450,7 +450,10 @@ impl MetaCpu {
             self.hle.checks.push(Check { kind, thread: t as u8, ret, sp, d0: out.d0, d1: out.d1, writes: out.writes, args });
             return None;
         }
-        for &(a, v) in &out.writes { let _ = self.memory.write32(a, v); }
+        for &(a, v) in &out.writes {
+            if self.dbg.watching { self.debug_access(a, 4, Some(v)); }
+            let _ = self.memory.write32(a, v);
+        }
         let r = &mut self.threads[t].regs;
         if let Some(v) = out.d0 { r.d0[0] = v; }
         if let Some(h) = out.d1 { r.d1[0] = h; }
