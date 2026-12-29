@@ -198,8 +198,8 @@ commands of the DAB code as if the antenna received nothing. The full scan
 visits channels 5A to 13F, reports "Keine Station gefunden" after about 83 s of
 emulated time and opens the DAB menu. FM opens its screen at 87.50 MHz.
 
-With a recording the DAB receiver works through to the loudspeaker. The
-recording takes the place of the tuner, mixer and resampler, and
+With a signal the DAB receiver works through to the loudspeaker. A
+recording or an RTL-SDR stick takes the place of the tuner, mixer and resampler, and
 `fs2340_dab.rs` that of the code in the MCP. `fs2340_fec.rs` models the two error
 correctors, which are hardware. Everything else is firmware: tuning, the control
 loops for frequency and timing, the station list, the DAB+ superframes, the
@@ -218,7 +218,21 @@ commas between recordings. Channels without a recording have no signal.
 The recording repeats without end. At the seam the receiver loses the frame and
 finds it again; the sound stops for one to two seconds.
 
-The option also sets the core clock to 341 MHz. The firmware programs the divider
+### Receiving live
+
+    metaemu-cli run-fs2340 ... --sdr[=HOST:PORT] [--sdr-gain DB]
+
+`--sdr` (`METAEMU_SDR`, `METAEMU_SDR_GAIN`) receives with an RTL-SDR stick through
+`rtl_tcp`, which it starts itself unless an address is given (`sdr.rs`). The stick
+moves to another channel when the firmware sends a DAB command there; the small
+corrections of the frequency loop are done in the mixer model. Every search ties
+the emulated time to the sample 0.2 s before the newest one. An emulator that is
+ahead waits for samples. One that is more than 3.8 s behind skips whole
+transmission frames, so that the receiver keeps its timing.
+
+### Core clock
+
+Both options also set the core clock to 341 MHz. The firmware programs the divider
 of the 1 MHz timer, 0x04830140, with 0x154 (80910f48), so this is the real clock.
 The emulator's usual 166 MHz leaves too little for the AAC decoder while thread 1
 computes a key, which it does after every start. `METAEMU_CPU_MHZ` overrides it.

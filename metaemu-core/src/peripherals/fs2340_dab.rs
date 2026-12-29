@@ -8,9 +8,9 @@
 //! into the buffers the firmware prepared, and the events. Error correction is
 //! hardware (`fs2340_fec`); everything after it is firmware.
 //!
-//! The samples come from recordings, one per channel, instead of the tuner,
-//! mixer and resampler. What the firmware writes to those still counts: the
-//! recording is shifted by the difference between its centre and the tuned
+//! The samples come from recordings, one per channel, or live from an RTL-SDR
+//! stick (`sdr`), instead of the tuner, mixer and resampler. What the firmware
+//! writes to those still counts: the signal is shifted by the difference between its centre and the tuned
 //! frequency and read at the rate of the resampler. So the firmware's own
 //! frequency, timing and rate control loops close over this file.
 //!
@@ -18,6 +18,7 @@
 //! spectrum value, who aligns the symbol grid within a symbol (`align`), and
 //! the format of the soft bits (`write_soft_bit`).
 
+use super::sdr::Sdr;
 use anyhow::{bail, Context, Result};
 use std::f64::consts::TAU;
 use std::fs::File;
@@ -193,12 +194,23 @@ pub(crate) struct Symbol {
     pub(crate) soft: Option<Box<[i8; SOFT_BITS]>>,
 }
 
-/// The receiver: a window that moves over the recording of the tuned channel.
+/// Where the samples of the tuned channel come from.
+#[derive(Clone, Copy, PartialEq)]
+enum Source { Recording(usize), Live }
+
+/// Channels are at most this far from the frequency tuned to; neighbours are
+/// 1.7 MHz apart.
+const NEAR_HZ: f64 = 600_000.0;
+/// Band III, with room for the offset of the tuner.
+const BAND_HZ: std::ops::RangeInclusive<f64> = 174e6..=240e6;
+
+/// The receiver: a window that moves over the signal of the tuned channel.
 #[derive(Default)]
 pub(crate) struct Receiver {
     recordings: Vec<Recording>,
-    current: Option<usize>,
-    /// Start of the next FFT window in the recording, and its symbol.
+    live: Option<Sdr>,
+    current: Option<Source>,
+    /// Start of the next FFT window in the signal, and its symbol.
     window: f64,
     index: usize,
     /// Phase of the frequency shift at `window`, in turns.
@@ -211,31 +223,59 @@ pub(crate) struct Receiver {
 impl Receiver {
     pub(crate) fn add(&mut self, recording: Recording) { self.recordings.push(recording); }
 
-    /// Take the recordings of the receiver before a reset.
-    pub(crate) fn keep_recordings(&mut self, old: &mut Self) { self.recordings = std::mem::take(&mut old.recordings); }
+    /// Receive live what no recording holds.
+    pub(crate) fn set_live(&mut self, sdr: Sdr) { self.live = Some(sdr); }
 
-    /// Follow the tuner. False if no recording holds the tuned channel.
-    pub(crate) fn tune(&mut self, tuning: Tuning) -> bool {
-        // Neighbouring channels are 1.7 MHz apart.
-        let near = self.recordings.iter().position(|r| (r.centre_hz - tuning.hz).abs() < 600_000.0);
+    /// Take the signals of the receiver before a reset.
+    pub(crate) fn keep_signals(&mut self, old: &mut Self) {
+        self.recordings = std::mem::take(&mut old.recordings);
+        self.live = old.live.take();
+    }
+
+    /// Follow the tuner. False if there is no signal of the tuned channel. The
+    /// stick moves to another channel only if `retune`: between two commands
+    /// the firmware may have written half of the tuner registers.
+    pub(crate) fn tune(&mut self, tuning: Tuning, retune: bool) -> bool {
+        let near = |hz: f64| (hz - tuning.hz).abs() < NEAR_HZ;
+        let near = self.recordings.iter().position(|r| near(r.centre_hz)).map(Source::Recording).or_else(|| {
+            let sdr = self.live.as_mut().filter(|sdr| BAND_HZ.contains(&tuning.hz) && !sdr.ended())?;
+            if !near(sdr.centre_hz()) {
+                if !retune { return None; }
+                sdr.set_frequency(tuning.hz);
+            }
+            Some(Source::Live)
+        });
         if near != self.current { self.previous = None; }
         self.current = near;
         near.is_some()
+    }
+
+    /// A search begins at `now_us`; nothing earlier will be asked for.
+    pub(crate) fn begin(&mut self, now_us: u64) {
+        if let (Some(Source::Live), Some(sdr)) = (self.current, &mut self.live) { sdr.anchor(Self::position(now_us) as i64); }
     }
 
     fn position(now_us: u64) -> f64 { now_us as f64 * (SAMPLE_RATE / 1e6) }
 
     /// Turns of the frequency shift per sample.
     fn shift(&self, tuning: Tuning) -> f64 {
-        self.current.map_or(0.0, |r| (self.recordings[r].centre_hz - tuning.hz) / SAMPLE_RATE)
+        let centre = match self.current {
+            Some(Source::Recording(r)) => self.recordings[r].centre_hz,
+            Some(Source::Live) => self.live.as_ref().map_or(tuning.hz, Sdr::centre_hz),
+            None => return 0.0,
+        };
+        (centre - tuning.hz) / SAMPLE_RATE
     }
 
     /// `count` samples from `first` on, shifted to the tuned frequency with
     /// `phase` turns at position `origin`.
     fn samples(&mut self, first: i64, count: usize, tuning: Tuning, origin: f64, phase: f64) -> Vec<Complex> {
         let shift = self.shift(tuning);
-        let Some(recording) = self.current.map(|r| &mut self.recordings[r]) else { return vec![Complex::default(); count] };
-        let mut samples = recording.read(first, count);
+        let mut samples = match (self.current, &mut self.live) {
+            (Some(Source::Recording(r)), _) => self.recordings[r].read(first, count),
+            (Some(Source::Live), Some(sdr)) => sdr.read(first, count, FRAME),
+            _ => return vec![Complex::default(); count],
+        };
         // The oscillator steps by rotation and is set anew every 256 samples.
         let step = Complex::turn(shift);
         for (block, samples) in samples.chunks_mut(256).enumerate() {
@@ -528,9 +568,9 @@ mod tests {
         let mut receiver = Receiver::default();
         receiver.add(recording.unwrap());
 
-        assert!(!receiver.tune(Tuning { hz: 201.712e6, step: 1.0 }));
+        assert!(!receiver.tune(Tuning { hz: 201.712e6, step: 1.0 }, true));
         let mut tuning = Tuning { hz: 200e6, step: 1.0 };
-        assert!(receiver.tune(tuning));
+        assert!(receiver.tune(tuning, true));
         let now = 300_123;
         assert!(receiver.guard_correlation(now, USEFUL, GUARD, tuning) > 0.8);
         assert!(receiver.guard_correlation(now, USEFUL / 2, GUARD / 2, tuning) < 0.1);

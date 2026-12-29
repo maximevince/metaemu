@@ -1221,6 +1221,12 @@ fn main() -> anyhow::Result<()> {
             no_wifi = true;
         } else if a == "--no-eth" {
             no_eth = true;
+        } else if a == "--sdr" || a.starts_with("--sdr=") {
+            // Live DAB reception (FS2340): the stick here, or an rtl_tcp server.
+            std::env::set_var("METAEMU_SDR", a.strip_prefix("--sdr=").unwrap_or(""));
+        } else if a == "--sdr-gain" || a == "--dab-iq" {
+            let Some(value) = it.next() else { anyhow::bail!("{a} needs a value") };
+            std::env::set_var(if a == "--dab-iq" { "METAEMU_DAB_IQ" } else { "METAEMU_SDR_GAIN" }, value);
         } else if a == "--usb-dir" {
             // USB Host Mass Storage: serve files from a local directory
             match it.next() {
@@ -1728,6 +1734,11 @@ OPTIONS
   --no-eth      no Ethernet network (overrides eth.enable and --net)
   --usb-dir <dir>  serve a local directory as USB mass storage (FAT32)
                 with MP3 files. Default: ./usb. Same as METAEMU_USB_DIR=<dir>
+  --sdr[=HOST:PORT]  FS2340: receive DAB live with the RTL-SDR stick in this
+                computer (needs the program rtl_tcp), or from an rtl_tcp server.
+                Same as METAEMU_SDR
+  --sdr-gain <dB>  gain of the stick (default: automatic)
+  --dab-iq <file>  FS2340: DAB from an I/Q recording. Same as METAEMU_DAB_IQ
   -h, --help    this help
 
 KEYS (extra)

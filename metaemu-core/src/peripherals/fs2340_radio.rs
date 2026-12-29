@@ -13,6 +13,7 @@
 //! Inferred: the order of the events of one command, and the time they take.
 
 use super::fs2340_dab::{Receiver, Recording, Tuning, SAMPLE_RATE, SOFT_BITS};
+use super::sdr::Sdr;
 use super::{Peripheral, SystemIrqController};
 use crate::memory::{Memory, GRAM_BASE, GRAM_SIZE};
 use std::any::Any;
@@ -250,10 +251,11 @@ impl Radio {
 
     /// Take over a command if the tuned channel has a signal.
     fn start(&mut self, reception: &mut Reception, memory: &Memory, now: u64, command: u32) -> bool {
-        if !reception.receiver.tune(self.tuning(memory)) {
+        if !reception.receiver.tune(self.tuning(memory), true) {
             (reception.task, reception.timed) = (Task::Idle, false);
             return false;
         }
+        if matches!(command, FIND_NULL_SYMBOL | MEASURE_SPECTRUM | FIND_FRAME) { reception.receiver.begin(now); }
         let task = match command {
             FIND_NULL_SYMBOL => Task::FindNull(now + FRAME_US),
             MEASURE_SPECTRUM => Task::Spectrum(now + SPECTRUM_US),
@@ -313,7 +315,7 @@ impl Radio {
     /// The next symbol is complete.
     fn symbol(&mut self, reception: &mut Reception, memory: &mut Memory) -> anyhow::Result<()> {
         let tuning = self.tuning(memory);
-        if !reception.receiver.tune(tuning) { reception.timed = false; return Ok(()); }
+        if !reception.receiver.tune(tuning, false) { reception.timed = false; return Ok(()); }
         let index = reception.receiver.index();
         if index == 0 { reception.in_frame = true; }
         let mut frame_end = 0;
@@ -516,11 +518,19 @@ pub(crate) fn attach_recordings(port: &mut dyn Any, specs: &[String]) -> anyhow:
     Ok(())
 }
 
+/// Let the DAB receiver hear an RTL-SDR stick (see [`Sdr::open`]).
+pub(crate) fn attach_sdr(port: &mut dyn Any, address: &str, gain: Option<f32>) -> anyhow::Result<()> {
+    let port = port.downcast_mut::<Fs2340RadioPort>().ok_or_else(|| anyhow::anyhow!("this machine has no FS2340 radio"))?;
+    let sdr = Sdr::open(address, gain)?;
+    port.radio.lock().unwrap().reception.get_or_insert_default().receiver.set_live(sdr);
+    Ok(())
+}
+
 impl Fs2340RadioPort {
-    /// Keep hearing the recordings after a reset.
-    pub(crate) fn keep_recordings(&mut self, old: &mut Self) {
+    /// Keep hearing the same signals after a reset.
+    pub(crate) fn keep_signals(&mut self, old: &mut Self) {
         if let Some(old) = &mut old.radio.lock().unwrap().reception {
-            self.radio.lock().unwrap().reception.get_or_insert_default().receiver.keep_recordings(&mut old.receiver);
+            self.radio.lock().unwrap().reception.get_or_insert_default().receiver.keep_signals(&mut old.receiver);
         }
     }
 }

@@ -65,6 +65,10 @@ pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_du
     if let Ok(list) = std::env::var("METAEMU_DAB_IQ") {
         attach_dab_iq(&mut cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
     }
+    if let Ok(address) = std::env::var("METAEMU_SDR") {
+        let gain = std::env::var("METAEMU_SDR_GAIN").ok().map(|g| g.parse().context("METAEMU_SDR_GAIN")).transpose()?;
+        attach_sdr(&mut cpu, &address, gain)?;
+    }
     Ok(cpu)
 }
 
@@ -93,7 +97,7 @@ pub(crate) fn restart(cpu: &mut MetaCpu, boot: &Arc<Boot>, status: u32) {
         both::<Fs2340Rtc>(cpu, &new, Fs2340Rtc::BASE, |old, new| new.keep_time(old))?;
         both::<Fs2340Reset>(cpu, &new, Fs2340Reset::BASE, |old, new| *new = Fs2340Reset::after_reset(old))?;
         both::<Fs2340Usb>(cpu, &new, Fs2340Usb::BASE, |old, new| if let Some(device) = old.unplug() { new.attach(device) })?;
-        both::<Fs2340RadioPort>(cpu, &new, crate::peripherals::fs2340_radio::MCP, |old, new| new.keep_recordings(old))?;
+        both::<Fs2340RadioPort>(cpu, &new, crate::peripherals::fs2340_radio::MCP, |old, new| new.keep_signals(old))?;
         both::<DwMmc>(cpu, &new, crate::peripherals::dw_mmc::host_base(true), |old, new| new.keep_network(old))?;
         Ok(new)
     });
@@ -271,10 +275,21 @@ pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
 /// the other thread is busy. `METAEMU_CPU_MHZ` overrides it.
 pub fn attach_dab_iq(cpu: &mut MetaCpu, recordings: &[String]) -> Result<()> {
     if recordings.is_empty() { return Ok(()); }
+    with_radio(cpu, |port| crate::peripherals::fs2340_radio::attach_recordings(port, recordings))
+}
+
+/// Let the DAB receiver hear an RTL-SDR stick, for channels without a
+/// recording. `address`: `HOST:PORT` of a running `rtl_tcp`, or empty to start
+/// it for the stick in this computer. `gain` in decibels, None = automatic.
+pub fn attach_sdr(cpu: &mut MetaCpu, address: &str, gain: Option<f32>) -> Result<()> {
+    with_radio(cpu, |port| crate::peripherals::fs2340_radio::attach_sdr(port, address, gain))
+}
+
+fn with_radio(cpu: &mut MetaCpu, f: impl FnOnce(&mut dyn std::any::Any) -> Result<()>) -> Result<()> {
     if std::env::var_os("METAEMU_CPU_MHZ").is_none() { cpu.cpu_mhz = CORE_MHZ; }
     let port = cpu.memory.get_peripheral(crate::peripherals::fs2340_radio::MCP).context("this machine has no FS2340 radio")?;
     let mut port = port.lock().unwrap();
-    crate::peripherals::fs2340_radio::attach_recordings(port.as_any_mut(), recordings)
+    f(port.as_any_mut())
 }
 
 /// Core clock the firmware sets up (see [`attach_dab_iq`]).
