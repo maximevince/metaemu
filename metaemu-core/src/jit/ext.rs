@@ -193,7 +193,7 @@ pub fn decode(w: u32, pc: u32, tp: &Template) -> Option<(u32, Op)> {
                 Some((cc, Op::X(Xop::RdPop { lo: l, hi: None })))
             }
         }
-        Enc::Mdrd => Some((cc, Op::X(Xop::Drain { n: ((w >> 7) & 3) + 1 }))),
+        Enc::Mdrd => Some((cc, Op::X(Xop::Drain { n: ((w >> 7) & 0x7f).count_ones() + 1 }))),
         Enc::Bitop => bitop(w, tp).map(|x| (cc, Op::X(x))),
         _ => None,
     }
@@ -575,6 +575,29 @@ mod emit {
             let on = b.ins().icmp_imm(IntCC::Equal, m, 3 << sh);
             let (chk, go, join) = (b.create_block(), b.create_block(), b.create_block());
             b.append_block_param(join, types::I32);
+            if self.fs2340 {
+                // Bit-reversed modes 4..7, as `cpu::reversed_carry`.
+                let (rest, rev) = (b.create_block(), b.create_block());
+                let r = b.ins().band_imm(tm, 4 << sh);
+                b.ins().brif(r, rev, &[], rest, &[]);
+                b.switch_to_block(rev);
+                let unit = b.ins().ushr_imm(tm, sh);
+                let unit = b.ins().band_imm(unit, 3);
+                let ones = i32c(b, u32::MAX);
+                let high = b.ins().ishl(ones, unit);
+                let step = b.ins().isub(new, old);
+                let step = b.ins().band(step, high);
+                let step = b.ins().bitrev(step);
+                let sum = b.ins().band(old, high);
+                let sum = b.ins().bitrev(sum);
+                let sum = b.ins().iadd(sum, step);
+                let sum = b.ins().bitrev(sum);
+                let sum = b.ins().band(sum, high);
+                let low = b.ins().band_not(old, high);
+                let sum = b.ins().bor(sum, low);
+                b.ins().jump(join, &[sum.into()]);
+                b.switch_to_block(rest);
+            }
             b.ins().brif(on, chk, &[], join, &[new.into()]);
             b.switch_to_block(chk);
             let sz = self.ct(b, 12);
@@ -602,6 +625,16 @@ mod emit {
         /// `dsp_mul32` product before the final narrowing.
         fn product(&self, b: &mut B, x: Value, y: Value) -> Value {
             let tm = self.ct(b, 1);
+            // 16-bit modes take the low halves, as `MetaCpu::dsp_factors`.
+            let (x, y) = if self.fs2340 {
+                let wide = b.ins().band_imm(tm, 2);
+                let mut factor = |v: Value| {
+                    let h = b.ins().ireduce(types::I16, v);
+                    let h = b.ins().sextend(types::I32, h);
+                    b.ins().select(wide, v, h)
+                };
+                (factor(x), factor(y))
+            } else { (x, y) };
             let x = b.ins().sextend(types::I64, x);
             let y = b.ins().sextend(types::I64, y);
             let p = b.ins().imul(x, y);
@@ -778,7 +811,7 @@ mod emit {
                 let imm = (w >> 25) & 1 != 0;
                 let p1 = (w >> 24) & 1 != 0;
                 let (dn, s1n, s2n) = ((w >> 19) & 31, (w >> 14) & 31, (w >> 9) & 31);
-                let o1z = major <= 1 && (w >> 2) & 1 != 0;
+                let o1z = major <= 1 && (w >> 2) & 1 != 0 && !(imm && e.fs2340); // L flag of the immediate form
                 let acc_dest = (16..20).contains(&dn) && args & 0x10 != 0 && w & 0x84 != 0;
                 let acc2 = (16..20).contains(&s2n) && (w >> 7) & 1 != 0 && args & 0x02 != 0;
                 let one = |b: &mut B, u: bool| -> (Value, Value, Value) {

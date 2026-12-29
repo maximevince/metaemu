@@ -156,6 +156,13 @@ fn ct_written(op: &Op) -> Option<u32> {
     }
 }
 
+/// Template forms left to the interpreter: `DH`, 16-bit memory operands,
+/// halving ADD/SUB, MIN and MAX.
+fn rare_template(w: u32, dw: u32, dtp: &Template) -> bool {
+    let major = dtp.opc >> 28;
+    (w >> 24) & 0xf == 5 || dw & if major == 5 { 0x20 } else { 1 } != 0 || (major <= 1 && dw & 0x20 != 0) || matches!(dtp.name, "MIN" | "MAX")
+}
+
 impl MetaCpu {
     /// Trace for `pc`, or None. One is built once the address is hot.
     #[inline]
@@ -310,8 +317,22 @@ impl MetaCpu {
         }
         // DSP MOV from an accumulator (`dsp_mov_acc`).
         let mov_acc = tp.ty == InsnType::Dsp && tp.enc == Enc::Dalu && tp.args & 0x40 != 0 && tp.opc >> 28 <= 1 && w & 0x81 == 0x80 && (16..20).contains(&((w >> 9) & 31));
-        let native = if mov_acc { None } else if tp.enc == Enc::Dtemplate {
+        // Forms only the interpreter knows: halving ADD/SUB, shifts of
+        // DSP RAM, 16-bit reads into the pipeline, conditional reads from it,
+        // [Ab+Ao++] (bit-reversed or modulo steps).
+        let rare = match tp.enc {
+            Enc::MovPort => !matches!((w >> 1) & 0xf, 0 | 15),
+            Enc::Dalu if tp.ty == InsnType::Dsp => match tp.opc >> 28 {
+                0 | 1 => w & 0x0600_0020 == 0x20,
+                5 => (w >> 14) & 31 > 15 && w & 1 == 0 || (w >> 19) & 31 > 15 || (w >> 25) & 1 == 0 && (w >> 9) & 31 > 15,
+                _ => false,
+            },
+            Enc::GetSet => tp.opc >> 28 == 0xC && (w >> 1) & 0xf == U_RD && (w >> 19) & 31 == RAMX || w & 0x0200_0081 == 0x81,
+            _ => false,
+        };
+        let native = if mov_acc || rare { None } else if tp.enc == Enc::Dtemplate {
             match defs[(tp.opc & 0xf) as usize] {
+                Some((dw, dtp)) if rare_template(w, dw, dtp) => None,
                 Some((dw, dtp)) if jit_dsp_ok() => crate::jit::ext::template(w, tp, dw, dtp).map(|x| (0, Op::X(x))),
                 _ => None,
             }

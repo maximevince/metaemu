@@ -279,6 +279,8 @@ pub const U_A0: u32 = 3;
 pub const U_A1: u32 = 4;
 pub const U_PC: u32 = 5;
 pub const U_RD: u32 = 6;
+/// Read port number of RAMX, the 16-bit sample view.
+pub(crate) const RAMX: u32 = 31;
 pub const U_TR: u32 = 7;
 pub const U_TT: u32 = 8;
 pub const U_FX: u32 = 9;
@@ -567,6 +569,71 @@ mod fs2340_cpu_tests {
         cpu.threads[0].regs.acc[0][0] = 0x1_0000_0000;
         cpu.exec(mov, 0x1000, tp).unwrap();
         assert_eq!(cpu.rd(U_D0, 15), Some(0x7fff_ffff));
+    }
+
+    /// DSP instructions of the FS2340 audio decoder, with the operands that its
+    /// kernels use. D0.0 and D1.0 start the operand codes at 0.
+    #[test]
+    fn fs2340_dsp_forms_of_the_audio_decoder() {
+        let run = |cpu: &mut MetaCpu, w: u32| { cpu.exec(w, 0x1000, crate::isa::lookup(w).unwrap()).unwrap(); };
+        let mut cpu = dsp_cpu(true);
+        let set = |cpu: &mut MetaCpu, unit: u32, n: u32, v: i32| { cpu.wr(unit, n, v as u32).unwrap(); };
+        let get = |cpu: &MetaCpu, unit: u32, n: u32| cpu.rd(unit, n).unwrap() as i32;
+        // DLO ADD D0.4,D0.0,D0.1 and DLO SUB D0.6,D0.0,D0.1: half the result, no overflow.
+        for (u, a, b) in [(U_D0, i32::MAX, i32::MAX - 2), (U_D1, -9, 4)] { set(&mut cpu, u, 0, a); set(&mut cpu, u, 1, b); }
+        run(&mut cpu, 0x0020_0330);
+        run(&mut cpu, 0x1030_0330);
+        assert_eq!([get(&cpu, U_D0, 4), get(&cpu, U_D1, 4)], [i32::MAX - 1, -3]);
+        assert_eq!([get(&cpu, U_D0, 6), get(&cpu, U_D1, 6)], [1, -7]);
+        // DL MIN D0.4,D0.4,D0.5 and DL MAX D0.4,D0.4,D0.7 clip signed samples.
+        for (u, v) in [(U_D0, 40_000), (U_D1, -40_000)] { set(&mut cpu, u, 4, v); set(&mut cpu, u, 5, 32767); set(&mut cpu, u, 7, -32768); }
+        run(&mut cpu, 0x7021_0b30);
+        run(&mut cpu, 0x7021_0f34);
+        assert_eq!([get(&cpu, U_D0, 4), get(&cpu, U_D1, 4)], [32767, -32768]);
+        // DL ADD D0.4,D0.4,#2: both units.
+        run(&mut cpu, 0x0220_0017);
+        assert_eq!([get(&cpu, U_D0, 4), get(&cpu, U_D1, 4)], [32769, -32766]);
+        // DL ASR D0.2,[D0AR.0++],#1 takes its source from the DSP RAM.
+        cpu.dsp_ram_write(false, 16, -10i32 as u32);
+        cpu.dsp_ram_write(true, 16, 10);
+        run(&mut cpu, 0x5214_43d0);
+        assert_eq!([get(&cpu, U_D0, 2), get(&cpu, U_D1, 2)], [-5, 5]);
+    }
+
+    #[test]
+    fn fs2340_template_definitions_are_saved_and_restored() {
+        let mut cpu = dsp_cpu(true);
+        cpu.memory.add_region(crate::memory::MemRegion::ram(0x3300_0000, 0x1000, "data".into()));
+        let run = |cpu: &mut MetaCpu, w: u32| { cpu.exec(w, 0x1000, crate::isa::lookup(w).unwrap()).unwrap(); };
+        // DLT SUB T0,[A0.3++]; D SETD [A1.3++],T0
+        run(&mut cpu, 0x101c_6112);
+        cpu.wr(U_A1, 3, 0x3300_0000).unwrap();
+        run(&mut cpu, 0x9404_e202);
+        assert_eq!(cpu.memory.read32(0x3300_0000).unwrap(), 0x101c_6112);
+        assert_eq!(cpu.rd(U_A1, 3), Some(0x3300_0004));
+        // Another definition of T0, then D GETD T0,[A0.3++].
+        run(&mut cpu, 0x6014_611a);
+        cpu.wr(U_A0, 3, 0x3300_0000).unwrap();
+        run(&mut cpu, 0x9400_e302);
+        assert_eq!(cpu.active_regs_ref().tdef(0).unwrap().0, 0x101c_6112);
+    }
+
+    #[test]
+    fn fs2340_bit_reversed_addresses() {
+        // An 8-entry table of 8-byte values: half the table as the step.
+        let mut a = 0x3300_0000;
+        let order: Vec<u32> = (0..8).map(|_| { let at = (a - 0x3300_0000) / 8; a = reversed_carry(a, 32, 3); at }).collect();
+        assert_eq!(order, [0, 4, 2, 6, 1, 5, 3, 7]);
+        assert_eq!(a, 0x3300_0000);
+    }
+
+    #[test]
+    fn fs2340_16_bit_multiplication_modes_take_signed_halves() {
+        for (fs2340, product) in [(true, -6), (false, 0xfffd * 2)] {
+            let mut cpu = dsp_cpu(fs2340);
+            cpu.threads[0].regs.ct[1] = 0;
+            assert_eq!(cpu.dsp_mul32(0xfffd, 2) as i32, product);
+        }
     }
 
     #[test]
@@ -1027,6 +1094,12 @@ fn jit_miss_note(tp: &'static Template, ic: u64) {
 enum Flow { Next, Jump(u32), Stop(String) }
 
 macro_rules! bail { ($($t:tt)*) => { return Ok(Flow::Stop(format!($($t)*))) } }
+
+/// Sum and difference of the DSP `O` forms (bit 5): halved, computed without
+/// overflow. The FS2340 FFT kernels use them in their first pass; only halving
+/// gives the audio decoder unity gain. Rounding towards minus infinity is assumed.
+fn half_add(a: u32, b: u32) -> u32 { ((a as i32 as i64 + b as i32 as i64) >> 1) as u32 }
+fn half_sub(a: u32, b: u32) -> u32 { ((a as i32 as i64 - b as i32 as i64) >> 1) as u32 }
 
 impl MetaCpu {
     fn disasm_args(t: &crate::isa::Template, insn: u32, pc: u32) -> String {
@@ -3856,6 +3929,7 @@ impl MetaCpu {
             && ((w & 0x0200_0002) != 0x2 || tp.opc >> 28 == 9)
             && !(tp.args & 0x04 != 0 && w & 0x40 != 0);
         let dsp_tmpl_use = tp.ty == InsnType::Dsp && tp.enc == Enc::Dalu && (w & 0x0200_0002) == 0x2 && tp.opc >> 28 != 9;
+        if self.memory.fs2340 && tp.enc == Enc::DgetSet { return self.exec_dget_set(w); }
         if tp.ty != InsnType::Gp && !dsp_alu && !dsp_tmpl_use && tp.enc != Enc::Dtemplate {
             bail!("DSP/FPU instruction not implemented");
         }
@@ -3864,6 +3938,10 @@ impl MetaCpu {
             if env_on!("METAEMU_TRACE_COND") {
                 eprintln!("[COND] skip pc={:#x} insn={:08x} name={} enc={:?} condcode={}", pc, w, tp.name, tp.enc, (w>>1)&0xf);
             }
+            // A conditional MOV from the read pipeline takes its entry in any
+            // case: 0x80892edc primes six reads and drains them with MOVLNE
+            // and five MOVLNV, whatever the condition.
+            if self.memory.fs2340 && tp.enc == Enc::MovPort { self.active_regs().rd_fifo.borrow_mut().pop_front(); }
             return Ok(Flow::Next);
         }
         // Cheap prefilter: the special-cased names all start with R/L/N.
@@ -3947,6 +4025,7 @@ impl MetaCpu {
             // layout as their GP counterparts, dispatched by major opcode.
             Enc::Dalu => if (w & 0x0200_0002) == 0x2 && tp.opc >> 28 != 9 { self.exec_dlt(w, tp) } else { match tp.opc >> 28 {
                 5 => self.exec_shift(w, tp),
+                7 if matches!(tp.name, "MIN" | "MAX") => self.exec_dsp_min_max(w, tp),
                 7 => self.exec_bitop(w, tp),
                 _ => self.exec_alu(w, pc, tp),
             } },
@@ -4109,10 +4188,10 @@ impl MetaCpu {
             // return an old value, the tree walk ran off the table and T0
             // spun forever at 100%).
             // The operand is the number of entries to drain (binutils prints
-            // MDRD #n, n = bits 7..8 + 1): the synthesis loop at 0xB012D0AC
+            // MDRD #n, one bit from bit 7 up per entry after the first): the synthesis loop at 0xB012D0AC
             // primes 4 MOVD RA loads and ends with MDRD #4.
             Enc::Mdrd => {
-                let n = ((w >> 7) & 3) + 1;
+                let n = ((w >> 7) & 0x7f).count_ones() + 1;
                 let f = self.active_regs().rd_fifo.borrow_mut();
                 for _ in 0..n { if f.pop_front().is_none() { break; } }
                 Ok(Flow::Next)
@@ -4225,6 +4304,46 @@ impl MetaCpu {
             } else {
                 match self.wr(base, dest_code, val) { Ok(Some(t)) => return Ok(Flow::Jump(t)), Ok(None) => {}, Err(e) => bail!("{}", e) }
             }
+        }
+        Ok(Flow::Next)
+    }
+
+    /// `D GETD Tn,[Ab++]` and `D SETD [Ab++],Tn`: load or save the definition
+    /// of a template, one word per slot. The word is opaque to the program (it
+    /// only saves and restores it), so it is the defining instruction here.
+    fn exec_dget_set(&mut self, w: u32) -> Result<Flow> {
+        let n = ((w >> 19) & 31) as usize;
+        if w & 6 != 2 || n > 15 { bail!("DSP register load/store {:08x} not implemented", w); }
+        let au = if (w >> 18) & 1 != 0 { U_A1 } else { U_A0 };
+        let bn = (w >> 14) & 0xf;
+        let base = self.rd(au, bn).unwrap_or(0);
+        let step = if (w >> 13) & 1 != 0 {
+            match (w >> 9) & 0xf { 1 => 4, 3 => -4i32 as u32, _ => 0 }
+        } else { self.rd(au, (w >> 9) & 0xf).unwrap_or(0) };
+        if (w >> 8) & 1 != 0 {
+            let dw = self.ld32(base).map_err(anyhow::Error::msg)?;
+            let tp = crate::isa::lookup(dw).filter(|t| t.ty == InsnType::Dsp && t.enc == Enc::Dalu && dw & 0x0200_0002 == 2 && t.opc >> 28 != 9);
+            let r = self.active_regs();
+            r.tdef_t[n] = tp;
+            r.tdef_mac[n] = tp.is_some_and(|t| tmpl_mac_shape(dw, t));
+            r.tdef_w[n] = dw;
+        } else {
+            let r = self.active_regs_ref();
+            let dw = if r.tdef_t[n].is_some() { r.tdef_w[n] } else { 0 };
+            self.st32(base, dw).map_err(anyhow::Error::msg)?;
+        }
+        let _ = self.wr(au, bn, base.wrapping_add(step));
+        Ok(Flow::Next)
+    }
+
+    /// DSP MIN/MAX (signed) of one or both data units.
+    fn exec_dsp_min_max(&mut self, w: u32, tp: &'static Template) -> Result<Flow> {
+        let first = (w >> 24) & 1 != 0;
+        let units: &[bool] = if w & 0x10 != 0 { &[first, !first] } else { &[first] };
+        for &u in units {
+            let a = self.tmpl_read(u, (w >> 14) & 31) as i32;
+            let b = self.tmpl_read(u, (w >> 9) & 31) as i32;
+            self.tmpl_write(u, (w >> 19) & 31, if tp.name == "MIN" { a.min(b) } else { a.max(b) } as u32);
         }
         Ok(Flow::Next)
     }
@@ -4578,7 +4697,8 @@ impl MetaCpu {
         let frac = txmode & 4 != 0;
         let acc_mode = dw & 0x84;
         for &u in units {
-            let mut p = (s1[u as usize] as i32 as i64) * (s2[u as usize] as i32 as i64);
+            let (a, b) = self.dsp_factors(txmode, s1[u as usize], s2[u as usize]);
+            let mut p = (a as i32 as i64) * (b as i32 as i64);
             if frac { p = p.wrapping_shl(1); }
             if hi32 { p >>= 32; }
             let acc = &mut self.active_regs().acc[u as usize][(o[0] & 3) as usize];
@@ -4592,7 +4712,12 @@ impl MetaCpu {
         let o = [(w >> 19) & 31, (w >> 14) & 31, (w >> 9) & 31, (w >> 4) & 31];
         self.active_regs().tmpl[n] = o;
         let daop_only = (w >> 24) & 0xf == 0x3;
-        if self.active_regs_ref().tdef_mac[n] && !daop_only {
+        // `DH Tn`: both units compute, but only the primary one takes part in the
+        // memory access. Shown by the overlap-add kernels of the FS2340 AAC
+        // decoder (0x80891918, 0x80891ac8), which prime such templates with
+        // single words and copy or fetch the value of the other unit themselves.
+        let half = self.memory.fs2340 && (w >> 24) & 0xf == 0x5;
+        if self.active_regs_ref().tdef_mac[n] && !daop_only && !half && !(self.memory.fs2340 && self.active_regs_ref().tdef_w[n] & 1 != 0) {
             if let Some((dw, _)) = self.active_regs_ref().tdef(n) { return self.tmpl_mac_fast(w, n, dw, o); }
         }
         let Some((dw, dtp)) = self.active_regs_ref().tdef(n) else {
@@ -4620,6 +4745,12 @@ impl MetaCpu {
         let dspram = (dw >> 17) & 3 == 3;
         let units_buf = [if dual { false } else { unit1 }, true];
         let units: &[bool] = if dual { &units_buf[..] } else { &units_buf[..1] };
+        // Units with a memory operand, and its size: 16 bits per unit in the
+        // `W` forms (bit 5 of a shift, bit 0 of the others).
+        let half_unit = [unit1];
+        let mem_units: &[bool] = if half { &half_unit } else { units };
+        let word = self.memory.fs2340 && dw & if dtp.opc >> 28 == 5 { 0x20 } else { 1 } != 0;
+        let pair = mem_units.len() == 2;
         let du = |u: bool| if u { U_D1 } else { U_D0 };
         let mut s1 = [0u32; 2]; let mut s2 = [0u32; 2]; let mut xv = [0u32; 2];
         // ACC2 source (DSP_ARGS_ACC2 + bit7 of the definition): o1 names an
@@ -4643,10 +4774,10 @@ impl MetaCpu {
         let mut store_addr: Option<u32> = None;
         let mut store_desc = false;
         if !daop_only {
-            let step: u32 = if dual { 8 } else { 4 };
+            let step: u32 = if word { 2 } else { 4 } * mem_units.len() as u32;
             if dspram {
                 let code = (dw >> 19) & 31;
-                if !load { store_addr = Some(u32::MAX); } else { for &u in units {
+                if !load { store_addr = Some(u32::MAX); } else { for &u in mem_units {
                     let a = self.dsp_ram_addr_h11(u, code, !load);
                     let ram = &mut self.active_regs().dsp_ram[u as usize];
                     let nn = ram.len();
@@ -4660,7 +4791,7 @@ impl MetaCpu {
                 // Dual access word order: the primary unit (bit 24) takes the word at
                 // the lower address (0xB008F4F0/F4F4 table load, antialias T3/T4).
                 // METAEMU_TMPL_SWAPDIR=1: old rule (swap on '--' only).
-                let desc = if env_on!("METAEMU_TMPL_SWAPDIR") { dual && (dw >> 18) & 1 != 0 && (dw >> 14) & 3 == 3 } else { dual && (dw >> 24) & 1 != 0 };
+                let desc = if env_on!("METAEMU_TMPL_SWAPDIR") { pair && (dw >> 18) & 1 != 0 && (dw >> 14) & 3 == 3 } else { pair && (dw >> 24) & 1 != 0 };
                 let (addr, post) = if (dw >> 18) & 1 != 0 {
                     (base, match (dw >> 14) & 3 { 1 => Some((base_no, step as i32)), 3 => Some((base_no, -(step as i32))), _ => None })
                 } else {
@@ -4681,12 +4812,16 @@ impl MetaCpu {
                     // new read from this template's address (primed by MOVx RA).
                     let (mut lo, mut hi) = self.active_regs().rd_fifo.borrow_mut().pop_front().unwrap_or((0, 0));
                     if desc && !env_on!("METAEMU_TMPL_NOSWAP") && !env_on!("METAEMU_TMPL_NOSWAPLD") { std::mem::swap(&mut lo, &mut hi); }
-                    if dual { memval[0] = lo; memval[1] = hi; } else { memval[units[0] as usize] = lo; }
-                    let lo2 = self.ld32(addr).map_err(anyhow::Error::msg)?;
-                    let hi2 = if dual { self.ld32(addr.wrapping_add(4)).map_err(anyhow::Error::msg)? } else { 0 };
+                    if pair { memval[0] = lo; memval[1] = hi; } else { memval[mem_units[0] as usize] = lo; }
+                    let (lo2, hi2) = if word {
+                        words(self.ld(addr, step).map_err(anyhow::Error::msg)?.0, step)
+                    } else {
+                        let lo2 = self.ld32(addr).map_err(anyhow::Error::msg)?;
+                        (lo2, if pair { self.ld32(addr.wrapping_add(4)).map_err(anyhow::Error::msg)? } else { 0 })
+                    };
                     self.active_regs().rd_fifo.borrow_mut().push_back((lo2, hi2));
                 } else {
-                    if load { for (k, &u) in units.iter().enumerate() { memval[u as usize] = self.ld32(addr.wrapping_add(4 * k as u32)).map_err(anyhow::Error::msg)?; } }
+                    if load { for (k, &u) in mem_units.iter().enumerate() { memval[u as usize] = self.ld32(addr.wrapping_add(4 * k as u32)).map_err(anyhow::Error::msg)?; } }
                     else { store_addr = Some(addr); store_desc = desc && !env_on!("METAEMU_TMPL_NOSWAP") && !env_on!("METAEMU_TMPL_NOSWAPST"); }
                 }
                 if let Some((no, d)) = post { let v = self.rd(au, no).unwrap_or(0); let nv = if no == base_no { self.modwrap(au, v, v.wrapping_add(d as u32)) } else { v.wrapping_add(d as u32) }; let _ = self.wr(au, no, nv); }
@@ -4698,8 +4833,11 @@ impl MetaCpu {
         let frac = txmode & 4 != 0 && !env_on!("METAEMU_TMPL_NOFRAC"); // fractional product shift
         let dacc = dtp.args & 0x10 != 0 && (dw & 0x84) != 0;
         let acc_mode = dw & 0x84;
+        let sat = txmode & 0x10 != 0;
+        let half_sum = self.memory.fs2340 && dw & 0x20 != 0;
         for &u in units {
-            let (a, b) = (s1[u as usize], s2[u as usize]);
+            let (mut a, mut b) = (s1[u as usize], s2[u as usize]);
+            if major == 6 { (a, b) = self.dsp_factors(txmode, a, b); }
             if acc2 && !dacc {
                 // ACC -> data register: shift the 64-bit accumulator, saturate to 32 bit.
                 let v = acc_src[u as usize];
@@ -4725,11 +4863,15 @@ impl MetaCpu {
                 continue;
             }
             let r: u32 = match major {
-                0 if txmode & 0x10 != 0 => (a as i32).saturating_add(b as i32) as u32,
-                1 if txmode & 0x10 != 0 => (a as i32).saturating_sub(b as i32) as u32,
+                0 if half_sum => half_add(a, b),
+                1 if half_sum => half_sub(a, b),
+                0 if sat => (a as i32).saturating_add(b as i32) as u32,
+                1 if sat => (a as i32).saturating_sub(b as i32) as u32,
                 0 => a.wrapping_add(b), 1 => a.wrapping_sub(b), 2 => a & b, 3 => a | b, 4 => a ^ b,
                 5 => dsp_shift(dtp.name, a, b as i32),
                 7 => match dtp.name {
+                    "MIN" if self.memory.fs2340 => (a as i32).min(b as i32) as u32,
+                    "MAX" if self.memory.fs2340 => (a as i32).max(b as i32) as u32,
                     "NORM" => norm32(a),
                     "ABS" => (a as i32).unsigned_abs(),
                     "NEG" => 0u32.wrapping_sub(a),
@@ -4750,10 +4892,10 @@ impl MetaCpu {
                 self.h11_write(u, o[0], r);
             }
         }
-        if load && !daop_only { for &u in units { self.h11_write(u, o[3], memval[u as usize]); } }
+        if load && !daop_only { for &u in mem_units { self.h11_write(u, o[3], memval[u as usize]); } }
         if let Some(sa) = store_addr {
             // Store forms transfer o3 after the ALU (compute, then store).
-            for (k, &u) in units.iter().enumerate() {
+            for (k, &u) in mem_units.iter().enumerate() {
                 let v = if o[3] < 16 { self.rd(du(u), o[3]).unwrap_or(0) } else { self.h11_read(u, o[3]) };
                 if sa == u32::MAX {
                     let code = (dw >> 19) & 31;
@@ -4763,7 +4905,8 @@ impl MetaCpu {
                     dram_wr(ram, a, v);
                 } else {
                     let slot = if store_desc { 1 - k as u32 } else { k as u32 };
-                    self.st32(sa.wrapping_add(4 * slot), v).map_err(anyhow::Error::msg)?;
+                    if word { self.st(sa.wrapping_add(2 * slot), 2, v, 0).map_err(anyhow::Error::msg)?; }
+                    else { self.st32(sa.wrapping_add(4 * slot), v).map_err(anyhow::Error::msg)?; }
                 }
             }
         }
@@ -4780,6 +4923,7 @@ impl MetaCpu {
         if unit != U_A0 && unit != U_A1 { return new; }
         let r = self.active_regs_ref();
         let mode = if unit == U_A0 { (r.ct[1] >> 8) & 7 } else { (r.ct[1] >> 12) & 7 };
+        if self.memory.fs2340 && mode >= 4 { return reversed_carry(old, new.wrapping_sub(old), mode - 4); }
         let size = r.ct[12] & 0xffff;
         if mode != 3 || size < 2 || env_on!("METAEMU_NO_MODULO") { return new; }
         let p2 = size.next_power_of_two();
@@ -4797,11 +4941,21 @@ impl MetaCpu {
         txmode & 3 == 2 || (self.memory.fs2340 && txmode & 3 == 3)
     }
 
+    /// Factors of a DSP multiplication: the 16-bit TXMODE.DXARITH modes (0 and
+    /// 1) take the signed low halves. The FS2340 filter at 0x80891ac8 depends on
+    /// it, multiplying signed samples that GETW left zero-extended. The FS2026
+    /// cores keep the behaviour they were verified with.
+    fn dsp_factors(&self, txmode: u32, a: u32, b: u32) -> (u32, u32) {
+        if !self.memory.fs2340 || txmode & 2 != 0 { return (a, b); }
+        (a as i16 as u32, b as i16 as u32)
+    }
+
     /// DSP 32-bit multiply per TXMODE: 32H arithmetic returns the high word of
     /// the 64-bit product, shifted left by one when the fractional bit is set
     /// (Q31 x Q31 -> Q31); other modes keep the low word.
     fn dsp_mul32(&self, a: u32, b: u32) -> u32 {
         let tm = self.active_regs_ref().ct[1];
+        let (a, b) = self.dsp_factors(tm, a, b);
         let mut p = (a as i32 as i64) * (b as i32 as i64);
         if tm & 4 != 0 && !env_on!("METAEMU_TMPL_NOFRAC") { p = p.wrapping_shl(1); }
         if self.dsp_high_word(tm) && !env_on!("METAEMU_TMPL_NOHI") { (p >> 32) as u32 } else { p as u32 }
@@ -4867,7 +5021,11 @@ impl MetaCpu {
         if tp.args & 1 != 0 && tp.ty == InsnType::Gp { bail!("QUICKRoT ALU not implemented"); }
         // o1z (bit 2) only exists in the unconditional forms; in conditional
         // forms bits 1..4 are the condition code.
-        let o1z = !cond && matches!(major, 0 | 1 | 8) && (w >> 2) & 1 != 0;
+        // In DSP forms with an immediate it is the L (both units) flag instead,
+        // as in DL ADD D0FrT,D0FrT,#2 (0x02200017). Not applied to the FS2026
+        // cores, where no such instruction has been checked.
+        let dsp_dual_imm = self.memory.fs2340 && imm && tp.ty == InsnType::Dsp;
+        let o1z = !cond && matches!(major, 0 | 1 | 8) && (w >> 2) & 1 != 0 && !dsp_dual_imm;
         let base = match (is_addr, unit_bit) { (true, 1) => U_A1, (true, _) => U_A0, (false, 1) => U_D1, _ => U_D0 };
         // Destination is bits[23:19] for every major (verified against
         // binutils: ANDT D1.6 = 0x2337fff9, ANDMB D0.5 = 0x222fffc4,
@@ -4924,7 +5082,11 @@ impl MetaCpu {
         }
         let a = if o1z && !imm { 0 } else { a };
         let setf = !is_addr && (w >> 27) & 1 != 0 && major <= 4;
+        // `DO` forms halve the result (bit 5, ADD and SUB of three registers).
+        let half_sum = self.memory.fs2340 && tp.ty == InsnType::Dsp && major <= 1 && !imm && !cond && w & 0x20 != 0;
         let res = match major {
+            0 if half_sum => half_add(a, b),
+            1 if half_sum => half_sub(a, b),
             0 => if setf { self.flags_add(a, b) } else { a.wrapping_add(b) },
             1 => if setf { self.flags_sub(a, b) } else { a.wrapping_sub(b) },
             2 => { let r = a & b; if setf { self.flags_logic(r) } else { r } }
@@ -4970,6 +5132,8 @@ impl MetaCpu {
             } else if let Some(v) = self.dsp_mov_acc(w, tp, other1) { v
             } else if s2n > 15 { self.dsp_ram_read(other1, s2n) } else { self.rd(other, s2n).unwrap_or(0) };
             let res2: u32 = match major {
+                0 if half_sum => half_add(a2, b2),
+                1 if half_sum => half_sub(a2, b2),
                 0 => a2.wrapping_add(b2), 1 => a2.wrapping_sub(b2), 2 => a2 & b2, 3 => a2 | b2, 4 => a2 ^ b2,
                 6 => match tp.name { n if n.starts_with("MULW") => (a2 & 0xffff).wrapping_mul(b2 & 0xffff), _ if tp.ty == InsnType::Dsp && tmpl_h11() => self.dsp_mul32(a2, b2), _ => a2.wrapping_mul(b2) },
                 _ => bail!("dual-unit ALU major {:#x} not implemented", major),
@@ -5064,13 +5228,17 @@ impl MetaCpu {
             }
             return Ok(Flow::Next);
         }
-        let a = self.rd(base, (w >> 14) & 31).unwrap();
-        let sh = if imm { (w >> 9) & 31 } else { self.rd(base, (w >> 9) & 31).unwrap() & 31 };
+        // Codes above 15 are DSP RAM operands, as in the ALU forms.
+        let ram = self.memory.fs2340 && tp.ty == InsnType::Dsp && !cond;
+        let a = if ram && s1c > 15 { self.dsp_ram_read(base == U_D1, s1c) } else { self.rd(base, s1c).unwrap() };
+        let s2c = (w >> 9) & 31;
+        let count = if imm { s2c } else if ram && s2c > 15 { self.dsp_ram_read(base == U_D1, s2c) } else { self.rd(base, s2c).unwrap() };
+        let sh = count & 31;
         let n = tp.name;
         // ASL (arithmetic shift left) is bit-identical to LSL for integers.
         let is_left = n.starts_with("LSL") || n.starts_with("ASL");
         let dsp_signed = tmpl_h11() && tp.ty == InsnType::Dsp && !imm;
-        let r = if dsp_signed { dsp_shift(n, a, self.rd(base, (w >> 9) & 31).unwrap() as i32) }
+        let r = if dsp_signed { dsp_shift(n, a, count as i32) }
             else if is_left { a << sh } else if n.starts_with("LSR") { a >> sh } else if n.starts_with("ASR") { ((a as i32) >> sh) as u32 } else { bail!("shift variant ({})", n) };
         if (w >> 27) & 1 != 0 { // ASSUME: bit 27 = S (flags) like the ALU
             // C = last bit shifted out (unchanged for a zero shift). The TBI timer
@@ -5082,12 +5250,15 @@ impl MetaCpu {
         // Dual-unit DSP shift (bit4): same shift in the other data unit.
         if tp.ty == InsnType::Dsp && (w & 0x10) != 0 && !cond {
             let other = pair_unit(base);
-            let a2 = self.rd(other, (w >> 14) & 31).unwrap_or(0);
-            let sh2 = if imm { sh } else { self.rd(other, (w >> 9) & 31).unwrap_or(0) & 31 };
-            let r2 = if dsp_signed { dsp_shift(n, a2, self.rd(other, (w >> 9) & 31).unwrap_or(0) as i32) }
+            let a2 = if ram && s1c > 15 { self.dsp_ram_read(other == U_D1, s1c) } else { self.rd(other, s1c).unwrap_or(0) };
+            let count2 = if imm { sh } else if ram && s2c > 15 { self.dsp_ram_read(other == U_D1, s2c) } else { self.rd(other, s2c).unwrap_or(0) };
+            let sh2 = count2 & 31;
+            let r2 = if dsp_signed { dsp_shift(n, a2, count2 as i32) }
                 else if is_left { a2 << sh2 } else if n.starts_with("LSR") { a2 >> sh2 } else { ((a2 as i32) >> sh2) as u32 };
-            let _ = self.wr(other, (w >> 19) & 31, r2);
+            let dn = (w >> 19) & 31;
+            if ram && dn > 15 { self.dsp_ram_write(other == U_D1, dn, r2); } else { let _ = self.wr(other, dn, r2); }
         }
+        if ram && (w >> 19) & 31 > 15 { self.dsp_ram_write(base == U_D1, (w >> 19) & 31, r); return Ok(Flow::Next); }
         match self.wr(du, (w >> 19) & 31, r) { Ok(Some(t)) => Ok(Flow::Jump(t)), Ok(None) => Ok(Flow::Next), Err(e) => bail!("{}", e) }
     }
 
@@ -5147,6 +5318,9 @@ impl MetaCpu {
         let (addr, newbase) = if ua {
             if pp { (basev, Some(basev.wrapping_add(off))) } else { let b = basev.wrapping_add(off); (b, Some(b)) }
         } else { (basev.wrapping_add(off), None) };
+        // [Ab+Ao++] follows the TXMODE addressing mode, as the bit-reversed SETL
+        // [A1.2+A1.3++] at 0x8089250c needs.
+        let step_reg = self.memory.fs2340 && (w >> 25) & 1 == 0;
         if is_get && ru == U_RD {
             // Read-pipeline prefetch (MOVx RA,[...]): queue the loaded value.
             // The port register/view selects the extracted form of the load
@@ -5155,7 +5329,8 @@ impl MetaCpu {
             // RA/RD = full. The Huffman walk at 0xB0090210 loads its table
             // entry with MOVD RAWX and uses the result as a small node
             // offset, so the halfword sign-extension must happen here.
-            let (mut lo, hi) = match self.ld(addr, size) { Ok(v) => v, Err(e) => bail!("{}", e) };
+            let (mut lo, mut hi) = match self.ld(addr, size) { Ok(v) => v, Err(e) => bail!("{}", e) };
+            if self.memory.fs2340 && rn == RAMX && matches!(size, 2 | 4) { (lo, hi) = words(lo, size); }
             lo = match rn {
                 24 => lo & 0xff,
                 25 => lo & 0xffff,
@@ -5171,7 +5346,10 @@ impl MetaCpu {
             if let Some(nb) = newbase { let _ = self.wr(bu, bn, nb); }
         } else if is_get {
             let (lo, hi) = match self.ld(addr, size) { Ok(v) => v, Err(e) => bail!("{}", e) };
-            if let Some(nb) = newbase { let _ = self.wr(bu, bn, nb); }
+            if let Some(nb) = newbase {
+                let nb = if step_reg { self.modwrap(bu, basev, nb) } else { nb };
+                let _ = self.wr(bu, bn, nb);
+            }
             let j = self.wr(ru, rn, lo).map_err(anyhow::Error::msg)?;
             if size == 8 { let _ = self.wr(pair_unit(ru), rn, hi); }
             if let Some(t) = j { return Ok(Flow::Jump(t)); }
@@ -5179,7 +5357,10 @@ impl MetaCpu {
             let lo = self.rd(ru, rn).unwrap_or(0);
             let hi = self.rd(pair_unit(ru), rn).unwrap_or(0);
             if let Err(e) = self.st(addr, size, lo, hi) { bail!("{}", e) }
-            if let Some(nb) = newbase { let _ = self.wr(bu, bn, nb); }
+            if let Some(nb) = newbase {
+                let nb = if step_reg { self.modwrap(bu, basev, nb) } else { nb };
+                let _ = self.wr(bu, bn, nb);
+            }
         }
         Ok(Flow::Next)
     }
@@ -5497,6 +5678,21 @@ fn dsp_shift(name: &str, a: u32, amt: i32) -> u32 {
     if left { if n >= 32 { 0 } else { a << n } }
     else if arith { ((a as i32) >> n.min(31)) as u32 }
     else if n >= 32 { 0 } else { a >> n }
+}
+
+/// Bit-reversed addressing (TXMODE A?ADDR 4..7 = REVB, REVW, REVD, REVL): the
+/// carry of the addition runs downwards and is lost below the size of the unit.
+/// Used by the FFTs of the FS2340 AAC decoder (0x80892494, 0x80893950).
+pub(crate) fn reversed_carry(old: u32, step: u32, unit: u32) -> u32 {
+    let low = (1 << unit) - 1;
+    let sum = (old & !low).reverse_bits().wrapping_add((step & !low).reverse_bits()).reverse_bits();
+    sum & !low | old & low
+}
+
+/// Entry of the read pipeline for a load of 16-bit samples (`MOVW RAMX`, `W`
+/// templates): sign-extended, one or two of them.
+fn words(v: u32, size: u32) -> (u32, u32) {
+    (v as i16 as u32, if size == 4 { ((v as i32) >> 16) as u32 } else { 0 })
 }
 
 pub(crate) fn tmpl_h11() -> bool {
