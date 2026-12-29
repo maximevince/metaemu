@@ -166,6 +166,8 @@ pub struct EmulatorApp {
     if_text: String,
     /// File name of the loaded flash (or RAM image), shown in the status bar.
     image_name: String,
+    /// File that keeps the FS2340 flash, if asked for.
+    flash_state: Option<metaemu_core::fs2340_flash::FlashState>,
     wifi_assoc: Option<bool>,
     canvas: sdl3::render::Canvas<sdl3::video::Window>,
     initial_threads: [metaemu_core::ThreadContext; metaemu_core::NUM_HW_THREADS],
@@ -337,6 +339,7 @@ impl EmulatorApp {
             if_text: String::new(),
             image_name: String::new(),
             wifi_assoc: None,
+            flash_state: None,
             canvas,
             skin,
             leds,
@@ -423,6 +426,12 @@ impl EmulatorApp {
                     .and_then(|p| p.lock().unwrap().framebuffer_copy())
             });
             if cpu.memory.fs2340 {
+                if let Some(state) = &mut self.flash_state {
+                    if let Err(e) = state.poll(cpu) {
+                        eprintln!("[FS2340] {e:#}; settings are no longer saved");
+                        self.flash_state = None;
+                    }
+                }
                 if let Some(rgb) = metaemu_core::fs2340::panel_rgb(cpu) {
                     for (out, c) in self.tft_rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
                         out[..3].copy_from_slice(c);
@@ -1143,6 +1152,7 @@ fn main() -> anyhow::Result<()> {
     let mut product_id: Option<String> = None;
     let mut fs2340_modules: Option<PathBuf> = None;
     let mut fs2340_update: Option<PathBuf> = None;
+    let mut fs2340_state: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -1158,6 +1168,8 @@ fn main() -> anyhow::Result<()> {
             match it.next() { Some(d) => fs2340_modules = Some(PathBuf::from(d)), None => anyhow::bail!("--fs2340 needs a directory path") }
         } else if a == "--update-image" {
             match it.next() { Some(f) => fs2340_update = Some(PathBuf::from(f)), None => anyhow::bail!("--update-image needs a .isu.bin file") }
+        } else if a == "--flash-state" {
+            match it.next() { Some(f) => fs2340_state = Some(PathBuf::from(f)), None => anyhow::bail!("--flash-state needs a file path") }
         } else if a == "--no-skin" {
             no_skin = true;
         } else if a == "--help" || a == "-h" {
@@ -1213,12 +1225,16 @@ fn main() -> anyhow::Result<()> {
     if let Some(modules) = &fs2340_modules {
         let skin = if no_skin { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
         let mut app = EmulatorApp::new_fs2340(modules, fs2340_update.as_deref(), 4, skin)?;
+        if let Some(path) = &fs2340_state {
+            app.flash_state = Some(metaemu_core::fs2340_flash::FlashState::open(&lock_emu(&app.emu).cpu, path)?);
+        }
         app.keys.path = app.skin.as_ref().map(|s| s.path.clone());
         app.canvas.window_mut().set_title(&window_title(Some("Kenwood CR-ST100S")))?;
         app.image_name = modules.display().to_string();
         let res = app.run();
         app.emu.quit.store(true, Ordering::Release);
         if let Some(h) = app.emu_thread.take() { let _ = h.join(); }
+        if let Some(state) = &mut app.flash_state { state.save(&lock_emu(&app.emu).cpu)?; }
         return res;
     }
     // config/metaemu.yaml defaults (command-line flags take precedence):
@@ -1644,6 +1660,8 @@ USAGE
   --fs2340 <dir>  FS2340 (Venice X) application modules made by
                 extract_fs2340_modules.py; add --update-image <file.isu.bin>
                 for the SPI flash contents.
+  --flash-state <file>  with --fs2340: keep the flash (settings) in this file
+                between runs. Delete it for a factory reset.
 
 OPTIONS
   --hw <file>   hardware description YAML (default: config/<id>.yaml, the id taken

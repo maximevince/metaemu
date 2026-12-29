@@ -425,6 +425,11 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         flash_dump: Option<PathBuf>,
 
+        /// Keep the flash contents (settings) in FILE: loaded if it exists,
+        /// updated when the firmware writes. Delete it for a factory reset
+        #[arg(long, value_name = "FILE")]
+        flash_state: Option<PathBuf>,
+
         /// Save the firmware's RGB565 panel output as a PPM image
         #[arg(long, value_name = "FILE")]
         panel_ppm: Option<PathBuf>,
@@ -484,15 +489,18 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+        Commands::RunFs2340 { extracted, update_image, flash_dump, flash_state, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
             )?;
+            let mut flash_state = flash_state
+                .map(|path| metaemu_core::fs2340_flash::FlashState::open(&cpu, &path)).transpose()?;
             if let Some(dir) = &panel_dir { std::fs::create_dir_all(dir)?; }
             // A picture counts once it is unchanged between two checks: the
             // firmware redraws in several transfers.
             let (mut seen, mut saved) = (None, None);
             let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs, |cpu| {
+                if let Some(state) = &mut flash_state { state.poll(cpu)?; }
                 let Some(dir) = &panel_dir else { return Ok(()) };
                 let now = metaemu_core::fs2340::panel_ppm(cpu);
                 if now.is_some() && now == seen && now != saved {
@@ -502,6 +510,7 @@ fn main() -> anyhow::Result<()> {
                 seen = now;
                 Ok(())
             })?;
+            if let Some(state) = &mut flash_state { state.save(&cpu)?; }
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
                     std::fs::write(&path, image)?;

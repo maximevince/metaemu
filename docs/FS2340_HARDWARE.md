@@ -20,7 +20,7 @@ of the controller at 0x04820000.
 | Part | Address | IRQ line | Status |
 |---|---|---|---|
 | System interrupt controller | 0x04820000 | - | modelled |
-| SPI flash and panel serial port | 0x02016500 | 92 | modelled; flash contents are lost at exit |
+| SPI flash and panel serial port | 0x02016500 | 92 | modelled; contents kept with `--flash-state` |
 | Second serial port | 0x02015e00 | 90 | modelled as a port with nothing attached |
 | Serial DMA, 4 channels | 0x020140c0 | 118-121 | modelled |
 | Key ladder ADC | 0x02017300, 0x02013148 | 95 | modelled |
@@ -33,7 +33,7 @@ of the controller at 0x04820000.
 | Watchdog and soft reset | 0x02015000 | - | unmapped; a reboot request hangs |
 | Always-on GPIO 0-4 | 0x02015500 | 73 | unmapped |
 | I2C master | 0x02013200 | 93 | unmapped; every transfer fails |
-| USB OTG controller, host mode | 0x02020000 | 96 | unmapped; the USB task spins |
+| USB OTG controller, host mode | 0x02020000 | 96 | modelled with an empty port |
 | Audio ports and DMA | 0x02013800, 0x02013a00, 0x02013e00, 0x02014000 | - | separate work |
 | DAB/FM front end | 0x02017000, 0x02055600, 0x0207f000, 0x02006000 | - | unmapped |
 | Chip identity words | 0x02013160-0x0201316c | - | unmapped, reads 0 |
@@ -47,8 +47,10 @@ steps at boot (flash reads at 0x3d0000, 0x3df000, 0x3e0000, ...), and
 writes about 25 KiB of defaults during a first boot. Reads, page program and
 4 KiB sector erase already work in the emulated flash.
 
-Nothing is written to a file at exit, and `--flash-dump` is an input only.
-Every start is therefore a first start, with the setup wizard.
+`--flash-state FILE` (metaemu-cli and metaemu-ui) keeps the flash in a file.
+It is saved 0.2 s of emulated time after the last write, and at exit. With the
+file, a second start goes straight to the main menu; without it, every start is
+a first start with the setup wizard. Delete the file for a factory reset.
 
 ## Powerdown controller, 0x02015000
 
@@ -144,7 +146,8 @@ transport b2048fd0-b204c000. Set-up values: GAHBCFG 0x2b, HCFG 4 (full speed
 only), GRXFSIZ 0x306, GNPTXFSIZ 0x01800306, HPTXFSIZ 0x03000486.
 
 The firmware requests a FIFO flush through GRSTCTL (0x02020010) and waits for
-the bit to clear, which never happens: 23.9 M reads in a boot to the wizard.
+the bit to clear. Without a model it waits forever (23.9 M reads in a boot to
+the wizard); `fs2340_usb.rs` now answers it.
 The model for the older module (`usb_ci.rs`, `usb_host.rs`) drives another
 controller. Its FAT32 image builder (`usb_host_fat32.rs`) can be reused.
 
@@ -184,8 +187,8 @@ timer was found.
 ## Overlays
 
 The image holds six chains. Chain 0 is resident; chains 1-5 are the overlays
-meta_oly1, 2, 4, 5 and 6. The boot to the wizard and the main menu does not
-load any. Their load path from flash has not been examined.
+meta_oly1, 2, 4, 5 and 6. Their load path from flash has not been
+examined, nor when the firmware needs them.
 
 ## Not located
 
