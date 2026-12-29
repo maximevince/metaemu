@@ -47,6 +47,7 @@ pub(crate) mod fs2340_hci;
 pub(crate) mod fs2340_bt_phone;
 pub(crate) mod fs2340_rtc;
 pub(crate) mod fs2340_i2c;
+pub(crate) mod fs2340_radio;
 mod debug_uart;
 mod fsfs;
 mod usb;
