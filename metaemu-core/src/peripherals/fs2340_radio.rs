@@ -52,8 +52,9 @@ const ITEM_VIEW: u32 = 0x3500_0000;
 const PREPARE: u32 = 0xaa;
 const FIND_NULL_SYMBOL: u32 = 0xd0;
 const MEASURE_SPECTRUM: u32 = 0xd7;
-/// The remaining commands that only need an acknowledgement here.
-const PLAIN: [u32; 7] = [0xb9, 0xc2, 0xc9, 0xe4, 0xf7, 0x101, 0x108];
+/// All commands. The others only need an acknowledgement here. Any other value
+/// is left alone: the FM code may use the item for something else.
+const COMMANDS: [u32; 10] = [PREPARE, 0xb9, 0xc2, 0xc9, FIND_NULL_SYMBOL, MEASURE_SPECTRUM, 0xe4, 0xf7, 0x101, 0x108];
 
 // Events.
 const NULL_SYMBOL: u32 = 3;
@@ -146,8 +147,7 @@ impl Radio {
                 event(HANDSHAKE_US, ACKNOWLEDGE, 0);
                 event(SPECTRUM_US, SPECTRUM, FLAT_SPECTRUM);
             }
-            _ if PLAIN.contains(&command) => event(HANDSHAKE_US, ACKNOWLEDGE, 0),
-            _ => log::warn!("FS2340 radio: unknown coprocessor command {command:#x}"),
+            _ => event(HANDSHAKE_US, ACKNOWLEDGE, 0),
         }
     }
 
@@ -166,7 +166,7 @@ impl Radio {
         if self.mcp[CONTROL] & RUN != 0 {
             let mailbox = self.item(MAILBOX);
             let command = memory.read32(mailbox)?;
-            if command != 0 {
+            if COMMANDS.contains(&command) {
                 memory.write32(mailbox, 0)?;
                 // A new command replaces the one in progress.
                 self.events.retain(|e| e.1 == ACKNOWLEDGE);
