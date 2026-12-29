@@ -96,14 +96,15 @@ the emulator loads the application from the update file directly.
 |---|---|
 | Menus, front panel, saved settings | works |
 | Wi-Fi and internet access | works |
-| Internet radio | works; on some stations the sound has short gaps for the first half minute |
+| Internet radio | works |
 | Podcasts | works |
 | MP3 files from a USB stick (a host folder) | works |
 | DAB | the scan completes but finds nothing, reception is not emulated yet |
 | FM | opens its screen, no reception |
 | Spotify Connect | not tested |
 | Bluetooth | simulated controller and phone only, the host's adapter is not used |
-| Infrared remote, restart after a reboot request | not emulated |
+| Restart, factory reset from the menu, watchdog | works; the USB recovery mode of the boot loader is not emulated |
+| Infrared remote | not emulated |
 
 Other FS2340 updates (other radios, other versions) are unpacked too, but have not been
 tested. Versions from about V4.8 need memory that is not modelled yet and stop at once.

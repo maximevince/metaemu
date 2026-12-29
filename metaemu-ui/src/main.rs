@@ -819,8 +819,12 @@ impl EmulatorApp {
         // Restart from the reset state captured after loading
         {
             let mut st = lock_emu(&self.emu);
-            st.cpu.threads = self.initial_threads.clone();
-            st.cpu.active_thread = 0;
+            if st.cpu.memory.fs2340 {
+                st.cpu.soft_reset(0);
+            } else {
+                st.cpu.threads = self.initial_threads.clone();
+                st.cpu.active_thread = 0;
+            }
             st.cpu.stop_reason = metaemu_core::StopReason::None;
             st.cpu.last_fault = None;
         }

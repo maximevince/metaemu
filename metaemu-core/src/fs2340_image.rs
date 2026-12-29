@@ -25,7 +25,7 @@ pub const FLASH_BASE: usize = 0x12000;
 const TABLE: usize = HEADER + 0x90;
 const MAX_BLOCK: usize = 20480;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
     /// Tag 16: name of the module that the next records belong to.
     Module(String),
@@ -39,6 +39,7 @@ pub(crate) enum Command {
     Startup(Vec<u32>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Chain {
     pub(crate) name: String,
     pub(crate) data: Vec<u8>,
@@ -46,6 +47,7 @@ pub(crate) struct Chain {
 }
 
 /// A checked and unpacked update file.
+#[derive(Clone)]
 pub struct UpdateImage {
     pub version: String,
     /// For example `ir-mmi-FS2340-0000-0082`.

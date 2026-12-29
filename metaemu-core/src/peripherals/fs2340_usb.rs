@@ -105,6 +105,11 @@ impl Fs2340Usb {
         usb
     }
 
+    /// The plugged device, for the machine after a reset.
+    pub(crate) fn unplug(&mut self) -> Option<MscDevice> {
+        self.device.take()
+    }
+
     /// Plug in a device.
     pub fn attach(&mut self, device: MscDevice) {
         self.device = Some(device);

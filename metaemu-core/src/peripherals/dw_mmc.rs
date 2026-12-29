@@ -248,6 +248,15 @@ impl DwMmc {
         self.dbaddr != 0
     }
 
+    /// Stay connected to the network of the machine before a reset.
+    pub(crate) fn keep_network(&mut self, old: &mut Self) {
+        self.net_pending = old.net_pending.clone();
+        if let (Some(dev), Some(old)) = (self.sdio_dev.as_mut(), old.sdio_dev.as_mut()) {
+            dev.backend = old.backend.take();
+            dev.fw_ready = old.fw_ready;
+        }
+    }
+
     /// Attach an SDIO WiFi device to this host.
     pub fn attach_sdio(&mut self, mut dev: Sd8782) {
         // Wire the card's interrupt output to raise RINTSTS SDIO bit.

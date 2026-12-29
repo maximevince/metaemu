@@ -5,6 +5,7 @@
 //! record. This skips the unavailable flash bootloader while exercising the
 //! real META/MiniM code of the application image.
 
+use crate::audio::AudioBus;
 use crate::cpu::MetaCpu;
 use crate::fs2340_image::{Command, UpdateImage, FLASH_BASE};
 use crate::hw::keytable::{self, KeyTable};
@@ -12,7 +13,7 @@ use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::fs2340_audio::{Fs2340AudioDma, Fs2340AudioPort, Fs2340AudioRegs};
 use crate::peripherals::{
-    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, fs2340_i2c::Fs2340I2c, fs2340_radio::Fs2340RadioPort, usb_host_fat32::MscDevice,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset::Fs2340Reset, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, fs2340_i2c::Fs2340I2c, fs2340_radio::Fs2340RadioPort, usb_host_fat32::MscDevice,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -58,11 +59,69 @@ fn fill_ram(memory: &mut Memory, address: u32, size: u32, value: u32) -> Result<
 /// `thread`: 0 = T0 only, 1 = T1 only, 2 = start both startup threads.
 /// The SPI flash holds the update, or `flash_dump` if there is one.
 pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_dump: Option<&Path>) -> Result<MetaCpu> {
+    let boot = Boot { image: image.clone(), chain: chain_index, thread };
+    let mut cpu = build(&boot, flash_dump, None)?;
+    cpu.fs2340_boot = Some(Arc::new(boot));
+    Ok(cpu)
+}
+
+/// What the machine was started with.
+pub(crate) struct Boot {
+    image: UpdateImage,
+    chain: usize,
+    thread: u8,
+}
+
+/// Bit of the boot status that asks the boot loader for its USB recovery mode.
+const STATUS_RECOVERY: u32 = 0x10;
+
+/// Reset `cpu`: load the firmware again into a new machine, as the boot loader
+/// does. The flash, the clock and the boot status keep their contents, and
+/// whatever is plugged into the radio stays there.
+pub(crate) fn restart(cpu: &mut MetaCpu, boot: &Arc<Boot>, status: u32) {
+    eprintln!("[RESET] FS2340 restarts, boot status {status:#x}");
+    if status & STATUS_RECOVERY != 0 {
+        eprintln!("[RESET] USB recovery mode is part of the boot loader, which is not emulated; starting the application");
+    }
+    let new = build(boot, None, Some(cpu.memory.audio.clone())).and_then(|mut new| {
+        new.continue_from(cpu);
+        new.fs2340_boot = Some(boot.clone());
+        both::<Fs2340Serial>(cpu, &new, 0x0201_6500, |old, new| new.move_flash(old))?;
+        both::<Fs2340Rtc>(cpu, &new, Fs2340Rtc::BASE, |old, new| new.keep_time(old))?;
+        both::<Fs2340Reset>(cpu, &new, Fs2340Reset::BASE, |old, new| *new = Fs2340Reset::after_reset(old))?;
+        both::<Fs2340Usb>(cpu, &new, Fs2340Usb::BASE, |old, new| if let Some(device) = old.unplug() { new.attach(device) })?;
+        both::<DwMmc>(cpu, &new, crate::peripherals::dw_mmc::host_base(true), |old, new| new.keep_network(old))?;
+        Ok(new)
+    });
+    match new {
+        Ok(new) => *cpu = new,
+        // The same image loaded before, so this is a fault of the emulator.
+        Err(e) => {
+            eprintln!("[RESET] failed: {e:#}");
+            for thread in &mut cpu.threads { thread.halted = true; }
+        }
+    }
+}
+
+/// Run `f` on the peripheral at `base` of the old and the new machine.
+fn both<T: 'static>(old: &MetaCpu, new: &MetaCpu, base: u32, f: impl FnOnce(&mut T, &mut T)) -> Result<()> {
+    let find = |cpu: &MetaCpu| cpu.memory.get_peripheral(base).with_context(|| format!("no peripheral at {base:#010x}"));
+    let (old, new) = (find(old)?, find(new)?);
+    let (mut old, mut new) = (old.lock().unwrap(), new.lock().unwrap());
+    let kind = "unexpected peripheral type";
+    f(old.as_any_mut().downcast_mut().context(kind)?, new.as_any_mut().downcast_mut().context(kind)?);
+    Ok(())
+}
+
+/// `audio`: the sound output to use instead of a new one.
+fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -> Result<MetaCpu> {
+    let &Boot { ref image, chain: chain_index, thread } = boot;
     let chain = image.chains.get(chain_index)
         .ok_or_else(|| anyhow!("FS2340 chain index {chain_index} out of range (have {})", image.chains.len()))?;
 
     let mut memory = Memory::new();
     memory.fs2340 = true;
+    if let Some(audio) = audio { memory.audio = audio; }
     add_fs2340_ram(&mut memory);
     let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
     let flash = match flash_dump {
@@ -86,7 +145,7 @@ pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_du
     let mut wlan_host = DwMmc::new_fs2340(irq.clone(), gpio.clone());
     wlan_host.attach_sdio(Sd8782::new_sd8977());
     let adc = Arc::new(Mutex::new(Fs2340Adc::new(irq.clone())));
-    let peripherals: [Arc<Mutex<dyn Peripheral>>; 15] = [
+    let peripherals: [Arc<Mutex<dyn Peripheral>>; 16] = [
         Arc::new(Mutex::new(IrqShare(irq.clone()))),
         Arc::new(Mutex::new(Fs2340PanelGpio(panel_gpio))),
         Arc::new(Mutex::new(Fs2340Dma::new(irq.clone(), [flash_serial.clone(), aux_serial.clone()]))),
@@ -102,6 +161,7 @@ pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_du
         Arc::new(Mutex::new(wlan_host)),
         gpio,
         Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),
+        Arc::new(Mutex::new(Fs2340Reset::default())),
     ];
     let audio_regs = Arc::new(Mutex::new(Fs2340AudioRegs::new(irq.clone())));
     let audio_dma = Fs2340AudioDma::new(audio_regs.clone(), irq.clone(), memory.audio.clone());

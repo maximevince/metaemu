@@ -110,6 +110,12 @@ impl Fs2340Serial {
         Ok(same)
     }
 
+    /// Take over the flash chip of the machine that is being reset.
+    pub(crate) fn move_flash(&mut self, old: &mut Self) {
+        std::mem::swap(&mut self.flash, &mut old.flash);
+        self.flash_writes = old.flash_writes;
+    }
+
     pub(crate) fn attach_panel(&mut self, gpio: Arc<AtomicU16>) {
         self.panel = Some(Fs2340Panel::default());
         self.panel_gpio = Some(gpio);

@@ -41,6 +41,12 @@ impl Fs2340Rtc {
         Self { irq, regs, since: None }
     }
 
+    /// The clock runs on through a reset; its interrupts are off afterwards.
+    pub(crate) fn keep_time(&mut self, old: &Self) {
+        self.regs[SECOND..SECOND + 6].copy_from_slice(&old.regs[SECOND..SECOND + 6]);
+        self.since = old.since;
+    }
+
     fn reg(&mut self, offset: u32) -> &mut u32 {
         &mut self.regs[offset as usize / 4]
     }

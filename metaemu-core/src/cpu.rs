@@ -691,6 +691,8 @@ pub struct MetaCpu {
     slice_debt: [u64; NUM_HW_THREADS],
     /// `cycle_count` when the current slice began.
     slice_start: u64,
+    /// What an FS2340 machine loads again after a reset.
+    pub(crate) fs2340_boot: Option<Arc<crate::fs2340::Boot>>,
     decode: DecodeCache,
     pub last_fault: Option<Fault>,
     /// Unmodelled MMIO addresses already reported once.
@@ -1132,7 +1134,7 @@ impl MetaCpu {
         Self {
             irq_status, threads, active_thread: 0, cur_pc_width: 4, memory, irq_controller, fsb: None, cycle_count: 0, instruction_count: 0,
             breakpoints: HashMap::new(), single_step: false, stop_reason: StopReason::None,
-            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64, slice_debt: [0; NUM_HW_THREADS], slice_start: 0,
+            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64, slice_debt: [0; NUM_HW_THREADS], slice_start: 0, fs2340_boot: None,
             decode: DecodeCache::default(), last_fault: None, mmio_seen: HashSet::new(), probe: std::env::var_os("METAEMU_PROBE").map(|_| Default::default()),
             trace: TraceRing::default(),
             trace_enabled: std::env::var_os("METAEMU_NO_TRACE_RING").is_none(),
@@ -5366,6 +5368,10 @@ impl MetaCpu {
     /// peripheral state are kept (the ROM and the firmware re-initialise
     /// them); keys held at power-on are released.
     pub fn soft_reset(&mut self, boot_flags: u32) {
+        if let Some(boot) = self.fs2340_boot.clone() {
+            crate::fs2340::restart(self, &boot, boot_flags);
+            return;
+        }
         self.itc_slots = None; // another image may bring another kernel
         eprintln!("[RESET] SoC soft reset, boot flags {:#x}", boot_flags);
         if let Some(p) = self.memory.get_peripheral(crate::peripherals::EMU_STRAP_BASE) {
@@ -5380,6 +5386,29 @@ impl MetaCpu {
         self.active_thread = 0;
         self.stop_reason = StopReason::None;
         self.set_boot_stage(BootStage::Init);
+    }
+
+    /// Continue the time, counters and debugging of `old`, the machine before
+    /// a reset.
+    pub(crate) fn continue_from(&mut self, old: &mut MetaCpu) {
+        self.cycle_count = old.cycle_count;
+        self.slice_start = old.cycle_count;
+        self.cycle_frac = old.cycle_frac;
+        self.instruction_count = old.instruction_count;
+        self.thread_cycles = old.thread_cycles;
+        self.idle_us = old.idle_us;
+        self.cpu_mhz = old.cpu_mhz;
+        self.enc_scan_us = old.enc_scan_us;
+        self.jit_stats = old.jit_stats;
+        self.trace_enabled = old.trace_enabled;
+        self.single_step = old.single_step;
+        std::mem::swap(&mut self.trace, &mut old.trace);
+        std::mem::swap(&mut self.profile, &mut old.profile);
+        std::mem::swap(&mut self.watch, &mut old.watch);
+        std::mem::swap(&mut self.dbg, &mut old.dbg);
+        std::mem::swap(&mut self.breakpoints, &mut old.breakpoints);
+        std::mem::swap(&mut self.pc_filter, &mut old.pc_filter);
+        std::mem::swap(&mut self.memory.led_watches, &mut old.memory.led_watches);
     }
 
     pub fn set_boot_stage(&mut self, stage: BootStage) {

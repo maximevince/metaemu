@@ -30,7 +30,7 @@ of the controller at 0x04820000.
 | WLAN SDIO host | 0x02014800 | 88 | modelled (separate work: Wi-Fi, Bluetooth) |
 | Infrared receiver | 0x02015200 | 110 | stub, wrongly labelled as panel control |
 | Real-time clock | 0x02015100 | 109 | modelled |
-| Watchdog and soft reset | 0x02015000 | - | unmapped; a reboot request hangs |
+| Watchdog and soft reset | 0x02015000 | - | modelled |
 | Always-on GPIO 0-4 | 0x02015500 | 73 | unmapped |
 | I2C master and amplifier | 0x02013200 | 93 | modelled; the amplifier settings have no effect on sound |
 | USB OTG controller, host mode | 0x02020000 | 96 | modelled, with a USB stick made from a folder |
@@ -77,8 +77,15 @@ b2007cf4 sets it and resets. According to `ghidra/annotations/dfu-recovery.tsv`
 (branch `fs2340`) nothing in this image calls that function, and the reachable
 reboots use the masks 0x0f, 0x40 (factory reset) and 0x20 (update).
 
-Not modelled. A model has to keep this block and the flash over the reset, and
-load the firmware again as the boot loader does.
+The firmware sets the watchdog to 0x8000000f. The public Linux driver of the
+block (`imgpdc_wdt`) gives the period as 2^(n+1) cycles of 32.768 kHz, here 2 s,
+and the cause of the last reset in bits 2:0 of 0x02015008 when read: 1 = timeout,
+3 = soft reset. 80915b28 reads it only if bit 4 is set too, which is inferred to
+mean that this block caused the reset. It goes into the fault report only.
+
+Modelled in `fs2340_reset.rs`; `fs2340.rs::restart` loads the firmware again as
+the boot loader does. The flash, the clock and 0x02015018-0x0201503c keep their
+contents. What the boot loader itself does with the boot status is not known.
 
 ### Real-time clock
 
