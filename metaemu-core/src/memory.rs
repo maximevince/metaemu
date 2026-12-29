@@ -699,6 +699,10 @@ impl Memory {
         *g = g.wrapping_add(1);
     }
 
+    /// Index into `code_gen` of the page behind `addr`.
+    #[inline]
+    pub fn code_page(&self, addr: u32) -> u32 { self.translate_address(addr) >> 12 }
+
     /// True when `addr` is plain memory (RAM fast path, or a data region
     /// without a peripheral): contents change only through our write paths.
     pub fn is_plain_mem(&self, addr: u32) -> bool {

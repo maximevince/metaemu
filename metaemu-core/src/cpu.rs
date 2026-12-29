@@ -248,6 +248,22 @@ impl TraceRing {
     }
 }
 
+/// One decoded FS2340 instruction. `key` is the PC, with bit 0 set for MiniM;
+/// it stays valid while the page holding the code is not written.
+#[derive(Clone, Copy)]
+struct Fs2340Line {
+    key: u32,
+    insn: u32,
+    width: u32,
+    page: u32,
+    gen: u32,
+    epoch: u32,
+    tpl: Option<&'static Template>,
+}
+impl Fs2340Line {
+    const EMPTY: Self = Self { key: 2, insn: 0, width: 4, page: 0, gen: 0, epoch: 0, tpl: None };
+}
+
 // Unit numbers (enum metag_unit)
 pub const U_CT: u32 = 0;
 pub const U_D0: u32 = 1;
@@ -616,6 +632,9 @@ pub struct MetaCpu {
     /// memory map epoch are unchanged (METAEMU_NO_ICACHE disables).
     icache: Vec<(u32, u32, Option<&'static Template>, u32, u32)>,
     icache_on: bool,
+    /// The same for FS2340 code, where the halfwords behind a PC live elsewhere
+    /// and the PC step depends on the instruction. Empty for other chips.
+    icache2: Vec<Fs2340Line>,
     /// Instructions between external IRQ deliveries (METAEMU_IRQ_BATCH).
     irq_batch: u64,
     /// Some per-step debug option (PCSAMPLE, CALLWATCH, KEYS, DUMP_AT,
@@ -1005,6 +1024,7 @@ impl MetaCpu {
             keys_on: std::env::var_os("METAEMU_KEYS").is_some() || std::env::var_os("METAEMU_KEYS_US").is_some(),
             icache: vec![(1, 0, None, 0, 0); 1 << 16],
             icache_on: std::env::var_os("METAEMU_NO_ICACHE").is_none(),
+            icache2: Vec::new(),
             irq_batch: std::env::var("METAEMU_IRQ_BATCH").ok().and_then(|v| v.parse().ok()).filter(|&v: &u64| v > 0).unwrap_or(8),
             dbg_any: ["METAEMU_PCSAMPLE", "METAEMU_CALLWATCH", "METAEMU_DUMP_AT", "METAEMU_TRACE_REGS",
                       "METAEMU_TRACE_FROM", "METAEMU_TRACE_INSN", "METAEMU_TMPL_STATS"].iter().any(|v| std::env::var_os(v).is_some()),
@@ -1106,8 +1126,7 @@ impl MetaCpu {
     /// Configure an FS2340 (Venice X) HLE boot: disable the FS2026-only fast
     /// paths and start one or two hardware threads at their compact entries.
     pub fn start_fs2340(&mut self, threads: &[(u8, u32, u32)]) {
-        self.jit_on = false;
-        self.icache_on = false;
+        self.icache2 = vec![Fs2340Line::EMPTY; 1 << 16];
         for th in self.threads.iter_mut() {
             th.running = false;
             th.halted = false;
@@ -1203,6 +1222,90 @@ impl MetaCpu {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
         Ok((core, 4 * n as u32))
+    }
+
+    /// The cached instruction at `pc`, if its page is unchanged since decoding.
+    #[inline]
+    fn fs2340_line(&self, pc: u32) -> Option<Fs2340Line> {
+        let e = self.icache2[((pc >> 2) & 0xFFFF) as usize];
+        let hit = e.key == pc | self.minim_enabled_at(pc) as u32
+            && e.gen == self.memory.code_gen[e.page as usize] && e.epoch == self.memory.code_epoch;
+        hit.then_some(e)
+    }
+
+    /// Fetch and decode at `pc`, keeping the result when the code is plain RAM
+    /// within one page.
+    fn fs2340_fetch_line(&mut self, pc: u32) -> Result<Fs2340Line, String> {
+        let (insn, width) = self.fetch_fs2340_instruction(pc)?;
+        let minim = self.minim_enabled_at(pc);
+        let (start, len) = if minim { (Self::minim_linear(pc), width / 2) } else { (pc, 4) };
+        let page = self.memory.code_page(start);
+        let line = Fs2340Line {
+            key: pc | minim as u32, insn, width, page, tpl: self.decode.get(insn),
+            gen: self.memory.code_gen[page as usize], epoch: self.memory.code_epoch,
+        };
+        if self.icache_on && pc & 3 == 0 && (start & 0xFFF) + len <= 0x1000 && self.memory.is_plain_mem(start) {
+            self.icache2[((pc >> 2) & 0xFFFF) as usize] = line;
+        }
+        Ok(line)
+    }
+
+    /// Block runner for FS2340: like `fast_run` without native code. A block
+    /// ends on a multiple of 64 instructions, so a run stops at the same
+    /// instruction with or without it.
+    fn fs2340_run(&mut self) -> Result<StopReason> {
+        let mut first = true;
+        loop {
+            if !first {
+                if self.instruction_count & 63 == 0 || crate::peripherals::soft_reset_pending() { return Ok(StopReason::None); }
+                self.step_prologue();
+            }
+            first = false;
+            let t = self.active_thread as usize;
+            if !self.threads[t].running || self.threads[t].halted { return Ok(StopReason::Halt); }
+            let pc = self.threads[t].regs.pc;
+            let line = match self.fs2340_line(pc) {
+                Some(l) if self.fast_pc_ok(pc) => l,
+                _ => {
+                    let r = self.step_body()?;
+                    if r != StopReason::None { return Ok(r); }
+                    continue;
+                }
+            };
+            let Some(tp) = line.tpl else { return self.step_body() };
+            self.cur_pc_width = line.width;
+            if self.instruction_count % 4096 == 0 && !self.itc_pending.is_empty() { self.itc_retry_pending()?; }
+            if !self.itc_deferred.is_empty() && self.instruction_count % 64 == 0 { self.itc_flush_deferred()?; }
+            if self.instruction_count % 2048 == 0 { self.cdmcu_poll()?; }
+            if self.trace_enabled { self.trace.push((t as u8, pc, line.insn)); }
+            self.idle_skip();
+            let flow = self.exec(line.insn, pc, tp)?;
+            let taken = matches!(flow, Flow::Jump(_));
+            self.pending_cycles = self.insn_cycles(tp, line.insn, taken);
+            match flow {
+                Flow::Next => {
+                    let r = &mut self.threads[t].regs;
+                    let mut np = pc.wrapping_add(line.width);
+                    if r.ct[8] != 0 && pc == r.ct[9] && r.ct[10] != 0 {
+                        r.ct[10] -= 1;
+                        np = r.ct[8];
+                    } else if r.ct[5] != 0 && pc == r.ct[6] && r.ct[7] != 0 {
+                        r.ct[7] -= 1;
+                        np = r.ct[5];
+                    }
+                    r.pc = np;
+                }
+                Flow::Jump(a) => self.threads[t].regs.pc = a,
+                Flow::Stop(what) => {
+                    self.last_fault = Some(Fault { pc, insn: line.insn, what: format!("{} ({})", what, tp.name) });
+                    self.stop_reason = StopReason::InvalidInstruction(line.insn);
+                    return Ok(self.stop_reason);
+                }
+            }
+            self.instruction_count += 1;
+            self.cycle_count += self.pending_cycles as u64;
+            self.thread_cycles[self.active_thread as usize & 3] += self.pending_cycles as u64;
+        }
     }
 
     /// Format one FS2340 instruction as `pc word name args`; also return its PC width.
@@ -1636,7 +1739,9 @@ impl MetaCpu {
     // ---------------- main step ----------------
     pub fn step(&mut self) -> Result<StopReason> {
         self.step_prologue();
-        if self.jit_on && !self.memory.fs2340 && !self.single_step && self.pinned.is_none() && !self.dbg_any { return self.fast_run(); }
+        if self.jit_on && !self.single_step && self.pinned.is_none() && !self.dbg_any {
+            return if self.memory.fs2340 { self.fs2340_run() } else { self.fast_run() };
+        }
         self.step_body()
     }
 
@@ -2404,8 +2509,9 @@ impl MetaCpu {
         let pc_width;
         let mut ic_tpl: Option<Option<&'static Template>> = None;
         let insn = if self.memory.fs2340 {
-            match self.fetch_fs2340_instruction(pc) {
-                Ok((w, width)) => { pc_width = width; w }
+            let line = match self.fs2340_line(pc) { Some(l) => Ok(l), None => self.fs2340_fetch_line(pc) };
+            match line {
+                Ok(l) => { pc_width = l.width; ic_tpl = Some(l.tpl); l.insn }
                 Err(what) => {
                     self.last_fault = Some(Fault { pc, insn: 0, what: what.clone() });
                     self.stop_reason = StopReason::InvalidInstruction(0);
