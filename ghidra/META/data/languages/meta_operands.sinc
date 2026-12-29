@@ -1,0 +1,320 @@
+# Operand tables. The suffix names the bit position of the register number.
+#
+# Units: 0 CT, 1 D0, 2 D1, 3 A0, 4 A1, 5 PC, 6 RD, 7 TR, 8 TT, 9 FX.
+# The 2-bit "short" unit field encodes A1 as 0.
+
+macro resultflags(r) { ZF = r == 0; NF = r s< 0; }
+macro addflags(a, b) { CF = carry(a, b); VF = scarry(a, b); resultflags(a + b); }
+# CF is the borrow, so CS and LO are the same condition.
+macro subflags(a, b) { CF = a < b; VF = sborrow(a, b); ZF = a == b; NF = (a - b) s< 0; }
+# Flags of 0 - a.
+macro negflags(a) { CF = a != 0; VF = a == 0x80000000; ZF = a == 0; NF = -a s< 0; }
+# An add or compare with zero never carries or overflows either.
+macro logicflags(r) { CF = 0; VF = 0; resultflags(r); }
+
+with : phase=1 {
+
+# ---- Conditions ----
+
+# Skips the rest of the instruction when the condition fails.
+cond: "" is cc=0 { }
+cond: "EQ" is cc=1 { if (!ZF) goto inst_next; }
+cond: "NE" is cc=2 { if (ZF) goto inst_next; }
+cond: "CS" is cc=3 { if (!CF) goto inst_next; }
+cond: "CC" is cc=4 { if (CF) goto inst_next; }
+cond: "MI" is cc=5 { if (!NF) goto inst_next; }
+cond: "PL" is cc=6 { if (NF) goto inst_next; }
+cond: "VS" is cc=7 { if (!VF) goto inst_next; }
+cond: "VC" is cc=8 { if (VF) goto inst_next; }
+cond: "HI" is cc=9 { if (CF || ZF) goto inst_next; }
+cond: "LS" is cc=10 { if (!(CF || ZF)) goto inst_next; }
+cond: "GE" is cc=11 { if (NF != VF) goto inst_next; }
+cond: "LT" is cc=12 { if (NF == VF) goto inst_next; }
+cond: "GT" is cc=13 { if (ZF || (NF != VF)) goto inst_next; }
+cond: "LE" is cc=14 { if (!ZF && (NF == VF)) goto inst_next; }
+cond: "NV" is cc=15 { goto inst_next; }
+
+test: "EQ" is cc=1 { export ZF; }
+test: "NE" is cc=2 { local t = !ZF; export t; }
+test: "CS" is cc=3 { export CF; }
+test: "CC" is cc=4 { local t = !CF; export t; }
+test: "MI" is cc=5 { export NF; }
+test: "PL" is cc=6 { local t = !NF; export t; }
+test: "VS" is cc=7 { export VF; }
+test: "VC" is cc=8 { local t = !VF; export t; }
+test: "HI" is cc=9 { local t = !(CF || ZF); export t; }
+test: "LS" is cc=10 { local t = CF || ZF; export t; }
+test: "GE" is cc=11 { local t = NF == VF; export t; }
+test: "LT" is cc=12 { local t = NF != VF; export t; }
+test: "GT" is cc=13 { local t = !ZF && (NF == VF); export t; }
+test: "LE" is cc=14 { local t = ZF || (NF != VF); export t; }
+
+# ---- Registers of the unit selected by bit 24 ----
+
+D19: d0_19 is b24=0 & d0_19 { export d0_19; }
+D19: d1_19 is b24=1 & d1_19 { export d1_19; }
+D14: d0_14 is b24=0 & d0_14 { export d0_14; }
+D14: d1_14 is b24=1 & d1_14 { export d1_14; }
+D9: d0_9 is b24=0 & d0_9 { export d0_9; }
+D9: d1_9 is b24=1 & d1_9 { export d1_9; }
+
+A19: a0_19 is b24=0 & a0_19 { export a0_19; }
+A19: a1_19 is b24=1 & a1_19 { export a1_19; }
+# The same register again, shown as the first source.
+D19s: D19 is D19 { export D19; }
+A19s: A19 is A19 { export A19; }
+A19c: a0_c is b24=0 & a0_c { export a0_c; }
+A19c: a1_c is b24=1 & a1_c { export a1_c; }
+
+# CPC0 and CPC1 read as the address of the current instruction.
+CPC: "CPC0" is b24=0 { export *[const]:4 inst_start; }
+CPC: "CPC1" is b24=1 { export *[const]:4 inst_start; }
+
+A14: a0_14 is b24=0 & b18=0 & a0_14 { export a0_14; }
+A14: a1_14 is b24=1 & b18=0 & a1_14 { export a1_14; }
+A14: CPC is n14=16 & CPC { export CPC; }
+A9: a0_9 is b24=0 & b13=0 & a0_9 { export a0_9; }
+A9: a1_9 is b24=1 & b13=0 & a1_9 { export a1_9; }
+A9: CPC is n9=16 & CPC { export CPC; }
+
+# Reading RD takes the oldest value of the read pipeline.
+RDpop: "RD" is word { local t:4 = rd_pop(); export t; }
+RDpop64: "RD" is word { local t:8 = rd_pop64(); export t; }
+
+# Second operand: same unit, or with bit 0 set ("O2R") a register 0-7 of
+# another unit.
+D9o: D9 is b0=0 & D9 { export D9; }
+D9o: a1_o is b0=1 & sel12=0 & a1_o { export a1_o; }
+D9o: d1_o is b0=1 & sel12=1 & b24=0 & d1_o { export d1_o; }
+D9o: d0_o is b0=1 & sel12=1 & b24=1 & d0_o { export d0_o; }
+D9o: RDpop is b0=1 & sel12=2 & RDpop { export RDpop; }
+D9o: a0_o is b0=1 & sel12=3 & a0_o { export a0_o; }
+
+A9o: A9 is b0=0 & A9 { export A9; }
+A9o: a1_o is b0=1 & sel12=0 & b24=0 & a1_o { export a1_o; }
+A9o: d1_o is b0=1 & sel12=0 & b24=1 & d1_o { export d1_o; }
+A9o: d0_o is b0=1 & sel12=1 & d0_o { export d0_o; }
+A9o: RDpop is b0=1 & sel12=2 & RDpop { export RDpop; }
+A9o: d1_o is b0=1 & sel12=3 & b24=0 & d1_o { export d1_o; }
+A9o: a0_o is b0=1 & sel12=3 & b24=1 & a0_o { export a0_o; }
+
+# ---- Registers of any unit ----
+# PC as a destination needs its own constructors, because it is a jump.
+
+W19u1: d0_19 is u1=1 & d0_19 { export d0_19; }
+W19u1: d1_19 is u1=2 & d1_19 { export d1_19; }
+W19u1: a0_19 is u1=3 & a0_19 { export a0_19; }
+W19u1: a1_19 is u1=4 & a1_19 { export a1_19; }
+W19u1: ct_19 is u1=0 & ct_19 { export ct_19; }
+W19u1: PCX is u1=5 & n19=1 & PCX { export PCX; }
+W19u1: tr_19 is u1=7 & tr_19 { export tr_19; }
+W19u1: tt_19 is u1=8 & tt_19 { export tt_19; }
+W19u1: fx_19 is u1=9 & fx_19 { export fx_19; }
+
+# The register of the paired unit, for 64-bit transfers.
+Y19u1: d1_19 is u1=1 & d1_19 { export d1_19; }
+Y19u1: d0_19 is u1=2 & d0_19 { export d0_19; }
+Y19u1: a1_19 is u1=3 & a1_19 { export a1_19; }
+Y19u1: a0_19 is u1=4 & a0_19 { export a0_19; }
+
+W19u5: d0_19 is u5=1 & d0_19 { export d0_19; }
+W19u5: d1_19 is u5=2 & d1_19 { export d1_19; }
+W19u5: a0_19 is u5=3 & a0_19 { export a0_19; }
+W19u5: a1_19 is u5=4 & a1_19 { export a1_19; }
+W19u5: ct_19 is u5=0 & ct_19 { export ct_19; }
+W19u5: PCX is u5=5 & n19=1 & PCX { export PCX; }
+W19u5: tr_19 is u5=7 & tr_19 { export tr_19; }
+W19u5: tt_19 is u5=8 & tt_19 { export tt_19; }
+W19u5: fx_19 is u5=9 & fx_19 { export fx_19; }
+
+W14u5: d0_14 is u5=1 & d0_14 { export d0_14; }
+W14u5: d1_14 is u5=2 & d1_14 { export d1_14; }
+W14u5: a0_14 is u5=3 & a0_14 { export a0_14; }
+W14u5: a1_14 is u5=4 & a1_14 { export a1_14; }
+W14u5: ct_14 is u5=0 & ct_14 { export ct_14; }
+W14u5: PCX is u5=5 & n14=1 & PCX { export PCX; }
+W14u5: tr_14 is u5=7 & tr_14 { export tr_14; }
+W14u5: tt_14 is u5=8 & tt_14 { export tt_14; }
+W14u5: fx_14 is u5=9 & fx_14 { export fx_14; }
+
+W19u10: d0_19 is u10=1 & d0_19 { export d0_19; }
+W19u10: d1_19 is u10=2 & d1_19 { export d1_19; }
+W19u10: a0_19 is u10=3 & a0_19 { export a0_19; }
+W19u10: a1_19 is u10=4 & a1_19 { export a1_19; }
+W19u10: ct_19 is u10=0 & ct_19 { export ct_19; }
+W19u10: PCX is u10=5 & n19=1 & PCX { export PCX; }
+W19u10: tr_19 is u10=7 & tr_19 { export tr_19; }
+W19u10: tt_19 is u10=8 & tt_19 { export tt_19; }
+W19u10: fx_19 is u10=9 & fx_19 { export fx_19; }
+
+Y19u10: d1_19 is u10=1 & d1_19 { export d1_19; }
+Y19u10: d0_19 is u10=2 & d0_19 { export d0_19; }
+Y19u10: a1_19 is u10=3 & a1_19 { export a1_19; }
+Y19u10: a0_19 is u10=4 & a0_19 { export a0_19; }
+
+# Sources. PC reads as the address of the next instruction.
+S19u10: W19u10 is W19u10 { export W19u10; }
+S19u10: "PC" is u10=5 & n19=0 { local t:4 = inst_next; export t; }
+S19u10: "CPC0" is u10=3 & n19=16 { local t:4 = inst_start; export t; }
+S19u10: "CPC1" is u10=4 & n19=16 { local t:4 = inst_start; export t; }
+S19u10: RDpop is u10=6 & RDpop { export RDpop; }
+
+S19u1: W19u1 is W19u1 { export W19u1; }
+S19u1: "PC" is u1=5 & n19=0 { local t:4 = inst_next; export t; }
+S19u1: RDpop is u1=6 & RDpop { export RDpop; }
+
+# ---- Registers of a short unit ----
+
+W19s3: d0_19 is s3=1 & d0_19 { export d0_19; }
+W19s3: d1_19 is s3=2 & d1_19 { export d1_19; }
+W19s3: a0_19 is s3=3 & a0_19 { export a0_19; }
+W19s3: a1_19 is s3=0 & a1_19 { export a1_19; }
+Y19s3: d1_19 is s3=1 & d1_19 { export d1_19; }
+Y19s3: d0_19 is s3=2 & d0_19 { export d0_19; }
+Y19s3: a1_19 is s3=3 & a1_19 { export a1_19; }
+Y19s3: a0_19 is s3=0 & a0_19 { export a0_19; }
+
+W19s0: d0_19 is s0=1 & d0_19 { export d0_19; }
+W19s0: d1_19 is s0=2 & d1_19 { export d1_19; }
+W19s0: a0_19 is s0=3 & a0_19 { export a0_19; }
+W19s0: a1_19 is s0=0 & a1_19 { export a1_19; }
+
+W0s3: d0_0 is s3=1 & d0_0 { export d0_0; }
+W0s3: d1_0 is s3=2 & d1_0 { export d1_0; }
+W0s3: a0_0 is s3=3 & a0_0 { export a0_0; }
+W0s3: a1_0 is s3=0 & a1_0 { export a1_0; }
+
+W14s5: d0_14 is s5=1 & d0_14 { export d0_14; }
+W14s5: d1_14 is s5=2 & d1_14 { export d1_14; }
+W14s5: a0_14 is s5=3 & a0_14 { export a0_14; }
+W14s5: a1_14 is s5=0 & a1_14 { export a1_14; }
+
+# Second destination of a 64-bit pop: its own number, in the paired unit.
+Y9s5: d1_9 is s5=1 & d1_9 { export d1_9; }
+Y9s5: d0_9 is s5=2 & d0_9 { export d0_9; }
+Y9s5: a1_9 is s5=3 & a1_9 { export a1_9; }
+Y9s5: a0_9 is s5=0 & a0_9 { export a0_9; }
+
+W19s7: d0_19 is s7=1 & d0_19 { export d0_19; }
+W19s7: d1_19 is s7=2 & d1_19 { export d1_19; }
+W19s7: a0_19 is s7=3 & a0_19 { export a0_19; }
+W19s7: a1_19 is s7=0 & a1_19 { export a1_19; }
+Y14s7: d1_14 is s7=1 & d1_14 { export d1_14; }
+Y14s7: d0_14 is s7=2 & d0_14 { export d0_14; }
+Y14s7: a1_14 is s7=3 & a1_14 { export a1_14; }
+Y14s7: a0_14 is s7=0 & a0_14 { export a0_14; }
+
+# ---- Memory ----
+
+base: W14s5 is W14s5 { export W14s5; }
+
+offreg: d0_9 is s5=1 & d0_9 { export d0_9; }
+offreg: d1_9 is s5=2 & d1_9 { export d1_9; }
+offreg: a0_9 is s5=3 & a0_9 { export a0_9; }
+offreg: a1_9 is s5=0 & a1_9 { export a1_9; }
+
+# GET/SET offsets count elements; bits 26 and 24 give the size.
+off6: "#"simm6 is b26=0 & b24=0 & simm6 { export *[const]:4 simm6; }
+off6: "#"v is b26=0 & b24=1 & simm6 [ v = simm6 * 2; ] { export *[const]:4 v; }
+off6: "#"v is b26=1 & b24=0 & simm6 [ v = simm6 * 4; ] { export *[const]:4 v; }
+off6: "#"v is b26=1 & b24=1 & simm6 [ v = simm6 * 8; ] { export *[const]:4 v; }
+
+mem: "["base"+"off6"]" is b25=1 & b7=0 & base & off6 { local a = base + off6; export a; }
+mem: "["base"++"off6"]" is b25=1 & b7=1 & b0=0 & base & off6 { local a = base + off6; base = a; export a; }
+mem: "["base"+"off6"++]" is b25=1 & b7=1 & b0=1 & base & off6 { local a = base; base = a + off6; export a; }
+mem: "[++"base"]" is b25=1 & b7=1 & b0=0 & uimm6=1 & base & off6 { local a = base + off6; base = a; export a; }
+mem: "["base"++]" is b25=1 & b7=1 & b0=1 & uimm6=1 & base & off6 { local a = base; base = a + off6; export a; }
+mem: "[--"base"]" is b25=1 & b7=1 & b0=0 & uimm6=63 & base & off6 { local a = base + off6; base = a; export a; }
+mem: "["base"--]" is b25=1 & b7=1 & b0=1 & uimm6=63 & base & off6 { local a = base; base = a + off6; export a; }
+mem: "["base"]" is b25=1 & b7=0 & uimm6=0 & base { local a = base; export a; }
+mem: "["base"]" is b25=1 & b7=1 & b0=0 & uimm6=0 & base { local a = base; export a; }
+mem: "["base"]" is b25=1 & b7=1 & b0=1 & uimm6=0 & base { local a = base; export a; }
+mem: "["base"+"offreg"]" is b25=0 & b7=0 & base & offreg { local a = base + offreg; export a; }
+mem: "["base"++"offreg"]" is b25=0 & b7=1 & b0=0 & base & offreg { local a = base + offreg; base = a; export a; }
+mem: "["base"+"offreg"++]" is b25=0 & b7=1 & b0=1 & base & offreg { local a = base; base = a + offreg; export a; }
+
+# Extended GET/SET: base register 0 or 1, 12-bit offset.
+basex: d0_x is s5=1 & d0_x { export d0_x; }
+basex: d1_x is s5=2 & d1_x { export d1_x; }
+basex: a0_x is s5=3 & a0_x { export a0_x; }
+basex: a1_x is s5=0 & a1_x { export a1_x; }
+memx: "["basex"+#"simm12"]" is size1=0 & basex & simm12 { local a:4 = basex + simm12; export a; }
+memx: "["basex"]" is size1=0 & basex & simm12=0 { local a:4 = basex; export a; }
+memx: "["basex"+#"v"]" is size1=1 & basex & simm12 [ v = simm12 * 2; ] { local a:4 = basex + v; export a; }
+memx: "["basex"]" is size1=1 & basex & simm12=0 { local a:4 = basex; export a; }
+memx: "["basex"+#"v"]" is size1=2 & basex & simm12 [ v = simm12 * 4; ] { local a:4 = basex + v; export a; }
+memx: "["basex"]" is size1=2 & basex & simm12=0 { local a:4 = basex; export a; }
+memx: "["basex"+#"v"]" is size1=3 & basex & simm12 [ v = simm12 * 8; ] { local a:4 = basex + v; export a; }
+memx: "["basex"]" is size1=3 & basex & simm12=0 { local a:4 = basex; export a; }
+
+# Cache operations scale by the line size, linked loads by the element size.
+memline: "["base"+#"v"]" is base & simm6 [ v = simm6 * 64; ] { local a:4 = base + v; export a; }
+memline: "["base"]" is base & uimm6=0 { local a:4 = base; export a; }
+memlnk: "["base"+#"simm6"]" is size1=0 & base & simm6 { local a:4 = base + simm6; export a; }
+memlnk: "["base"+#"v"]" is size1=1 & base & simm6 [ v = simm6 * 2; ] { local a:4 = base + v; export a; }
+memlnk: "["base"+#"v"]" is size1=2 & base & simm6 [ v = simm6 * 4; ] { local a:4 = base + v; export a; }
+memlnk: "["base"+#"v"]" is size1=3 & base & simm6 [ v = simm6 * 8; ] { local a:4 = base + v; export a; }
+
+# XFR addresses: source in the upper fields, destination in the lower ones.
+xsb: d0_19 is s2=1 & d0_19 { export d0_19; }
+xsb: d1_19 is s2=2 & d1_19 { export d1_19; }
+xsb: a0_19 is s2=3 & a0_19 { export a0_19; }
+xsb: a1_19 is s2=0 & a1_19 { export a1_19; }
+xso: d0_14 is s2=1 & d0_14 { export d0_14; }
+xso: d1_14 is s2=2 & d1_14 { export d1_14; }
+xso: a0_14 is s2=3 & a0_14 { export a0_14; }
+xso: a1_14 is s2=0 & a1_14 { export a1_14; }
+xdb: d0_9 is s0=1 & d0_9 { export d0_9; }
+xdb: d1_9 is s0=2 & d1_9 { export d1_9; }
+xdb: a0_9 is s0=3 & a0_9 { export a0_9; }
+xdb: a1_9 is s0=0 & a1_9 { export a1_9; }
+xdo: d0_4 is s0=1 & d0_4 { export d0_4; }
+xdo: d1_4 is s0=2 & d1_4 { export d1_4; }
+xdo: a0_4 is s0=3 & a0_4 { export a0_4; }
+xdo: a1_4 is s0=0 & a1_4 { export a1_4; }
+
+xsrc: "["xsb"+"xso"]" is b27=0 & xsb & xso { local a = xsb + xso; export a; }
+xsrc: "["xsb"++"xso"]" is b27=1 & b24=0 & xsb & xso { local a = xsb + xso; xsb = a; export a; }
+xsrc: "["xsb"+"xso"++]" is b27=1 & b24=1 & xsb & xso { local a = xsb; xsb = a + xso; export a; }
+xdst: "["xdb"+"xdo"]" is b26=0 & xdb & xdo { local a = xdb + xdo; export a; }
+xdst: "["xdb"++"xdo"]" is b26=1 & b24=0 & xdb & xdo { local a = xdb + xdo; xdb = a; export a; }
+xdst: "["xdb"+"xdo"++]" is b26=1 & b24=1 & xdb & xdo { local a = xdb; xdb = a + xdo; export a; }
+
+# ---- Immediates and targets ----
+
+I16: "#"imm16 is b1=0 & imm16 { export *[const]:4 imm16; }
+I16: "#"simm16 is b1=1 & simm16 { export *[const]:4 simm16; }
+I16u: "#"imm16 is imm16 { export *[const]:4 imm16; }
+# T: the immediate is the top half. M: the other half is all ones.
+I16t: "#"imm16 is imm16 { local v:4 = imm16 << 16; export v; }
+I16mb: "#"imm16 is b1=0 & imm16 { local v:4 = imm16 | 0xffff0000; export v; }
+I16mb: "#"simm16 is b1=1 & simm16 { local v:4 = simm16 | 0xffff0000; export v; }
+I16mt: "#"imm16 is imm16 { local v:4 = (imm16 << 16) | 0xffff; export v; }
+I8: "#"imm8 is imm8 { export *[const]:4 imm8; }
+I5: "#"imm5 is imm5 { export *[const]:4 imm5; }
+
+rel: addr is rel19 [ addr = inst_start + rel19 * 4; ] { export *:4 addr; }
+
+# Absolute target of MOVT reg,#hi ; JUMP|CALL reg,#lo.
+far: addr is hi & imm16 [ addr = (hi << 16) + imm16; ] { export *:4 addr; }
+
+# Destination of MOVT. Leaves the immediate in the context of the next
+# instruction, so that a JUMP or CALL there has a direct target.
+Dhi: d0_19 is b24=0 & d0_19 & n19 & imm16
+  [ hi = imm16; hi_reg = n19; hi_unit = 1; hi_valid = 1;
+    globalset(inst_next, hi); globalset(inst_next, hi_reg);
+    globalset(inst_next, hi_unit); globalset(inst_next, hi_valid); ] { export d0_19; }
+Dhi: d1_19 is b24=1 & d1_19 & n19 & imm16
+  [ hi = imm16; hi_reg = n19; hi_unit = 2; hi_valid = 1;
+    globalset(inst_next, hi); globalset(inst_next, hi_reg);
+    globalset(inst_next, hi_unit); globalset(inst_next, hi_valid); ] { export d1_19; }
+Ahi: a0_19 is b24=0 & a0_19 & n19 & imm16
+  [ hi = imm16; hi_reg = n19; hi_unit = 3; hi_valid = 1;
+    globalset(inst_next, hi); globalset(inst_next, hi_reg);
+    globalset(inst_next, hi_unit); globalset(inst_next, hi_valid); ] { export a0_19; }
+Ahi: a1_19 is b24=1 & a1_19 & n19 & imm16
+  [ hi = imm16; hi_reg = n19; hi_unit = 0; hi_valid = 1;
+    globalset(inst_next, hi); globalset(inst_next, hi_reg);
+    globalset(inst_next, hi_unit); globalset(inst_next, hi_valid); ] { export a1_19; }
+
+} # phase=1

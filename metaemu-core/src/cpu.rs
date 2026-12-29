@@ -487,6 +487,24 @@ mod fs2340_cpu_tests {
     }
 
     #[test]
+    fn fs2340_decode_cache_notices_rewritten_code() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        memory.add_region(crate::memory::MemRegion::ram(0x3300_0000, 0x1000, "code".into()));
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.start_fs2340(&[(1, 0xb380_0000, 0)]);
+        // Plain code (bit 23 set, bit 20 clear) runs from the 0xb... alias.
+        cpu.memory.add_region(crate::memory::MemRegion::ram(0x3380_0000, 0x1000, "plain".into()));
+        for word in [0x0200_0104u32, 0x0200_0204] {
+            cpu.memory.write32(0x3380_0000, word).unwrap();
+            assert!(cpu.fs2340_line(0xb380_0000).is_none());
+            assert_eq!(cpu.fs2340_fetch_line(0xb380_0000).unwrap().insn, word);
+            assert_eq!(cpu.fs2340_line(0xb380_0000).unwrap().insn, word);
+        }
+    }
+
+    #[test]
     fn fs2340_blocking_txstat_read_consumes_one_kick() {
         let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
         memory.fs2340 = true;
@@ -1198,31 +1216,7 @@ impl MetaCpu {
         let first = read_hw(&self.memory, linear)?;
         let words = crate::isa::minim::instruction_words(first);
         let second = if words == 2 { Some(read_hw(&self.memory, linear.wrapping_add(2))?) } else { None };
-        let decoded = second.and_then(|second| {
-            let prefix = u32::from(first);
-            let core = u32::from(second);
-            // Extended ANDcc/ORcc/XORcc with operand replacement (HTP TRM
-            // 3.3.13/39/59). Match before the old table's broader logic row.
-            if prefix & 0xe000 == 0xe000 && core & 0x0c01 == 0x0401
-                && matches!(core >> 12, 2..=4)
-            {
-                let flags = (prefix & 0x1000) << 15;
-                let unit = (core & 0x0200) << 15;
-                let dest = ((prefix >> 8) & 15) << 19;
-                let source1 = ((prefix >> 5) & 7) << 14;
-                let source2 = (prefix & 31) << 9;
-                return Some(((core & 0xf000) << 16 | 0x0400_0000 | flags | unit
-                    | dest | source1 | source2 | (core & 0x01ff), 2));
-            }
-            if first & 0xff00 == 0xb300 && core & 0xc201 == 0x4201 {
-                // Long MOVTT uses the unit-to-unit register fields. Model the
-                // register transfer without emitting a hardware trace record.
-                let source = u32::from((first >> 4) & 15);
-                let dest = u32::from(first & 15);
-                return Some((0xa300_0000 | (source << 19) | (dest << 14) | (core & 0x3dfe), 2));
-            }
-            None
-        }).or_else(|| crate::isa::minim::decode(first, second));
+        let decoded = crate::isa::minim::decode_htp(first, second);
         let Some((core, n)) = decoded else {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
@@ -1232,7 +1226,7 @@ impl MetaCpu {
     /// The cached instruction at `pc`, if its page is unchanged since decoding.
     #[inline]
     fn fs2340_line(&self, pc: u32) -> Option<Fs2340Line> {
-        let e = self.icache2[((pc >> 2) & 0xFFFF) as usize];
+        let e = *self.icache2.get(((pc >> 2) & 0xFFFF) as usize)?;
         let hit = e.key == pc | self.minim_enabled_at(pc) as u32
             && e.gen == self.memory.code_gen[e.page as usize] && e.epoch == self.memory.code_epoch;
         hit.then_some(e)
@@ -1250,7 +1244,7 @@ impl MetaCpu {
             gen: self.memory.code_gen[page as usize], epoch: self.memory.code_epoch,
         };
         if self.icache_on && pc & 3 == 0 && (start & 0xFFF) + len <= 0x1000 && self.memory.is_plain_mem(start) {
-            self.icache2[((pc >> 2) & 0xFFFF) as usize] = line;
+            if let Some(e) = self.icache2.get_mut(((pc >> 2) & 0xFFFF) as usize) { *e = line; }
         }
         Ok(line)
     }

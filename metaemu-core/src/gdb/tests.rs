@@ -350,7 +350,8 @@ fn state(cpu: &MetaCpu) -> Vec<u64> {
 #[test]
 fn stops_do_not_disturb_the_run() {
     use crate::cpu::debugger::{Resume::*, Watchpoint};
-    const END: u64 = 50_000;
+    // The block runner ends its blocks on multiples of 64 instructions.
+    const END: u64 = 64 * 800;
     let mut free = machine(true, Default::default());
     while free.instruction_count < END { free.step().unwrap(); }
     let mut cpu = machine(true, Default::default());

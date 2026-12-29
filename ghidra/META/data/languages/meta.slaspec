@@ -1,0 +1,21 @@
+# Imagination META HTP (META 2.1), little endian.
+#
+# MiniM code is loaded at its execution addresses with every compact
+# instruction already expanded to the 32-bit word it stands for (see
+# ghidra/README.md). The context bit `wide` marks instructions that take
+# 8 bytes of PC space instead of 4.
+
+define endian=little;
+define alignment=4;
+
+# META fetches MiniM code through addresses that also name unrelated data, so
+# code and data are separate address spaces.
+define space code type=ram_space size=4 default;
+define space ram type=ram_space size=4;
+define space register type=register_space size=4;
+
+@include "meta_regs.sinc"
+@include "meta_reglists.sinc"
+@include "meta_operands.sinc"
+@include "meta_core.sinc"
+@include "meta_opaque.sinc"

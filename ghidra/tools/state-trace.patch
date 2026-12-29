@@ -1,0 +1,103 @@
+--- a/metaemu-core/src/cpu.rs
++++ b/metaemu-core/src/cpu.rs
+@@ -1460,6 +1460,7 @@
+         true
+     }
+     fn ld8(&mut self, a: u32) -> Result<u32, String> {
++        if ST_ON.load(std::sync::atomic::Ordering::Relaxed) { st_acc(self, a, 0); }
+         match self.memory.read8(a) { Ok(v) => Ok(v as u32), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, None); Ok(0) } Err(e) => Err(e.to_string()) }
+     }
+     /// TXUXXRXRQ request: DREADY(31) RDnWR(16) thread(13:12) reg(8:4) unit(3:0).
+@@ -1495,6 +1496,7 @@
+         } else { None }
+     }
+     fn ld32(&mut self, a: u32) -> Result<u32, String> {
++        if ST_ON.load(std::sync::atomic::Ordering::Relaxed) { if a & 3 == 0 { for i in 0..4 { st_acc(self, a + i, 0); } } }
+         if a == 0x0480_FFF0 { return Ok(self.uxx_dt); }
+         if a == 0x0480_FFF8 { return Ok(self.uxx_rq); }
+         if let Some((t, r)) = Self::uct_reg(a) {
+@@ -1523,6 +1525,7 @@
+         }
+     }
+     fn st8(&mut self, a: u32, v: u32) -> Result<(), String> {
++        if ST_ON.load(std::sync::atomic::Ordering::Relaxed) { st_store(a, v & 0xff, 1); }
+         if !self.watch.is_empty() { self.watch_hit(a, v, 1); }
+         match self.memory.write8(a, v as u8) { Ok(()) => Ok(()), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, Some(v)); Ok(()) } Err(e) => Err(e.to_string()) }
+     }
+@@ -1591,6 +1594,7 @@
+         }
+         if !self.watch.is_empty() && a & 3 == 0 { self.watch_hit(a, v, 4); }
+         if a & 3 != 0 { for i in 0..4 { self.st8(a.wrapping_add(i), v >> (8 * i))?; } return Ok(()); }
++        if ST_ON.load(std::sync::atomic::Ordering::Relaxed) { st_store(a, v, 4); }
+         match self.memory.write32(a, v) { Ok(()) => Ok(()), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, Some(v)); self.mmio_regs.insert(a, v); Ok(()) } Err(e) => Err(e.to_string()) }
+     }
+     fn st16(&mut self, a: u32, v: u32) -> Result<(), String> { self.st8(a, v)?; self.st8(a.wrapping_add(1), v >> 8) }
+@@ -2867,7 +2871,7 @@
+         } else {
+             match tpl {
+                 None => Flow::Stop("no matching opcode template".into()),
+-                Some(tp) => self.exec(insn, pc, tp)?,
++                Some(tp) => { let on = self.memory.fs2340 && st_begin(self, pc, insn, pc_width, t); let f = self.exec(insn, pc, tp)?; if on { st_end(self, pc.wrapping_add(pc_width), &f, t); } f }
+             }
+         };
+         // Charge this instruction's cycle cost to the NEXT tick_timers() call.
+@@ -5128,3 +5132,49 @@
+     }
+     (if v < 0 { !s } else { s }).leading_zeros() - 1
+ }
++
++pub static ST_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++struct St { n: HashMap<u32, u32>, out: std::io::BufWriter<std::fs::File>, l: Vec<(u32,u32,u32)>, s: Vec<(u32,u32,u32)> }
++static STS: std::sync::Mutex<Option<St>> = std::sync::Mutex::new(None);
++fn st_regs(cpu: &MetaCpu, t: usize) -> String {
++    use std::fmt::Write;
++    let r = &cpu.threads[t].regs; let f = r.flags(); let mut o = String::new();
++    write!(o, "{:x}", (f.z as u32) << 3 | (f.n as u32) << 2 | (f.c as u32) << 1 | f.v as u32).unwrap();
++    for i in 0..32 { write!(o, " {:x}", cpu.rd(U_D0, i).unwrap()).unwrap(); }
++    for i in 0..32 { write!(o, " {:x}", cpu.rd(U_D1, i).unwrap()).unwrap(); }
++    for i in 0..16 { write!(o, " {:x}", cpu.rd(U_A0, i).unwrap()).unwrap(); }
++    for i in 0..16 { write!(o, " {:x}", cpu.rd(U_A1, i).unwrap()).unwrap(); }
++    for i in 0..32 { write!(o, " {:x}", r.ct[i]).unwrap(); }
++    for i in 0..8 { write!(o, " {:x}", r.tr[i]).unwrap(); }
++    write!(o, " {:x}", r.pcx).unwrap();
++    o
++}
++fn st_begin(cpu: &MetaCpu, pc: u32, insn: u32, w: u32, t: usize) -> bool {
++    use std::io::Write;
++    let mut g = STS.lock().unwrap();
++    if g.is_none() { let Ok(p) = std::env::var("ST") else { return false }; *g = Some(St { n: HashMap::new(), out: std::io::BufWriter::new(std::fs::File::create(p).unwrap()), l: vec![], s: vec![] }); }
++    let st = g.as_mut().unwrap();
++    let c = st.n.entry(pc).or_insert(0); *c += 1;
++    if !(*c <= 2 || *c == 50 || *c == 1000) { return false; }
++    st.l.clear(); st.s.clear();
++    write!(st.out, "{pc:x} {insn:x} {w} {t} {} {}", cpu.threads[t].regs.rd_fifo.borrow().len(), st_regs(cpu, t)).unwrap();
++    ST_ON.store(true, std::sync::atomic::Ordering::Relaxed); true
++}
++fn st_acc(cpu: &mut MetaCpu, a: u32, _k: u32) {
++    // Bytes as they are in memory before the access; I/O reads as unknown.
++    let v = cpu.memory.read8(a).ok(); let mut g = STS.lock().unwrap(); let st = g.as_mut().unwrap();
++    st.l.push((a, v.map_or(0x100, |x| x as u32), 1));
++}
++fn st_store(a: u32, v: u32, n: u32) { STS.lock().unwrap().as_mut().unwrap().s.push((a, v, n)); }
++fn st_end(cpu: &MetaCpu, next: u32, f: &Flow, t: usize) {
++    use std::io::Write;
++    ST_ON.store(false, std::sync::atomic::Ordering::Relaxed);
++    let mut g = STS.lock().unwrap(); let st = g.as_mut().unwrap();
++    let np = match f { Flow::Next => next, Flow::Jump(a) => *a, Flow::Stop(_) => 0 };
++    write!(st.out, " | {np:x} {} | L", st_regs(cpu, t)).unwrap();
++    for (a, v, _) in &st.l { write!(st.out, " {a:x}:{v:x}").unwrap(); }
++    write!(st.out, " | S").unwrap();
++    for (a, v, n) in &st.s { write!(st.out, " {a:x}:{v:x}:{n}").unwrap(); }
++    writeln!(st.out).unwrap();
++}
++pub fn st_flush() { use std::io::Write; if let Some(s) = STS.lock().unwrap().as_mut() { s.out.flush().unwrap(); } }
+--- a/metaemu-cli/src/main.rs
++++ b/metaemu-cli/src/main.rs
+@@ -484,6 +484,7 @@
+                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
+             )?;
+             let cpu = run_machine(cpu, max_instr, step, breakpoint, dump_regs)?;
++            metaemu_core::cpu::st_flush();
+             if let Some(path) = panel_ppm {
+                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
+                     std::fs::write(&path, image)?;

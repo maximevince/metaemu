@@ -473,6 +473,17 @@ enum Commands {
         range: Vec<String>,
     },
 
+    /// Write the FS2340 application image for the Ghidra META module
+    ExportGhidra {
+        /// Directory produced by extract_fs2340_modules.py
+        #[arg(long, value_name = "DIR")]
+        extracted: PathBuf,
+
+        /// Output directory for fs2340.bin and fs2340.map
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
+
     /// Boot the FS2340 application image from extracted decoded modules (HLE)
     RunFs2340 {
         /// Directory produced by extract_fs2340_modules.py
@@ -549,6 +560,7 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Commands::ExportGhidra { extracted, out } => metaemu_core::ghidra_export::export(&extracted, &out),
         Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs, gdb } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
