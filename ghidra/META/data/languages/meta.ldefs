@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="META"
+            endian="little"
+            size="32"
+            variant="HTP"
+            version="1.0"
+            slafile="meta.sla"
+            processorspec="meta.pspec"
+            id="META:LE:32:HTP">
+    <description>Imagination META HTP, 32-bit words (MiniM code pre-expanded)</description>
+    <compiler name="default" spec="meta.cspec" id="default"/>
+  </language>
+</language_definitions>
