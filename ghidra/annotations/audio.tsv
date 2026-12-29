@@ -1,0 +1,22 @@
+# Audio output on FS2340 V4.5.13 (customisation 0082). Names are descriptive,
+# except audevtEventHandler, which the firmware prints. The register maps are
+# described in metaemu-core/src/peripherals/fs2340_audio.rs.
+func	b193a4d0	i2s_out_isr	I2S out interrupt (line 82): FIFO underrun, status 0x02013a88, clear 0x02013a90.
+func	b193a564	i2s_out_start	Starts I2S out (0x02013a00) and its transfer queue (list DMA channel 0).
+func	b193a96c	i2s_out_write	Queues sample buffers for I2S out.
+func	b193b118	spdif_out_start	Starts S/PDIF out (0x02013e00) and its transfer queue (list DMA channel 2).
+func	b1939844	i2s_in_start	Starts I2S in (0x02013800, Aux-In) and its transfer queue (list DMA channel 1).
+func	8091523c	audio_dma_isr	List DMA interrupt (lines 112 + channel): retires descriptors up to the one in progress (+0x10).
+func	8091533c	audio_dma_start	Starts a descriptor list on a channel of the DMA at 0x02014000.
+func	80915604	audio_dma_queue	Appends a descriptor to a running list and clears the end bit of the previous one.
+func	b193f8e4	audevtEventHandler	Audio events on T0. Sends RPC 0x19 to T1 and waits, so sound stops after 8 buffers if the RPC server on T1 is not running.
+func	80912928	rpc_server	Serves calls from the other hardware thread. On T1 it starts at the end of main, after the Bluetooth set-up.
+func	80912b7c	rpc_call	Calls a function on the other hardware thread and waits for the reply.
+func	80891138	src_interpolate	Sample-rate converter, second stage: interpolates between the doubled samples (DSP, TXMODE 0x1f).
+func	80891478	src_double_rate	Sample-rate converter, first stage: symmetric FIR that doubles the rate. Coefficients in DSP RAM bank A, samples in bank B.
+note	80891370	-	MOV D0.15,AC0.0 (0x00782184): reads the accumulator.
+label	02013110	audio_clock	+0 I2S, +4 S/PDIF clock: divider - 1 in bits 28:23.
+label	02013800	i2s_in	I2S in (Aux-In).
+label	02013a00	i2s_out	I2S out.
+label	02013e00	spdif_out	S/PDIF out.
+label	02014000	audio_dma	List DMA, channels of 0x20 bytes: 0 I2S out, 1 I2S in, 2 S/PDIF out.
