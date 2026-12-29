@@ -196,6 +196,11 @@ fn audio_finish(cpu: &MetaCpu, sink: &mut Option<WavSink>) -> anyhow::Result<()>
 #[command(name = "metaemu")]
 #[command(about = "META CPU Emulator for Frontier Silicon FS2026")]
 struct Cli {
+    /// Run at the speed of the real device instead of as fast as possible
+    /// (needed for live streams and anything else that keeps real time)
+    #[arg(long, global = true)]
+    realtime: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -238,6 +243,39 @@ impl GdbOptions {
         }
         server.attach(cpu);
         Ok(Some(server))
+    }
+}
+
+/// Set by --realtime.
+static REALTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds a run loop back to emulated time = host time.
+struct Pacer { start: Option<(std::time::Instant, u64)>, next_us: u64 }
+
+impl Pacer {
+    /// Emulated time between two looks at the host clock.
+    const STEP_US: u64 = 1_000;
+    /// Further behind than this (slow host, debugger stop): do not catch up.
+    const MAX_LAG_US: u64 = 200_000;
+
+    fn new() -> Self {
+        let on = REALTIME.load(std::sync::atomic::Ordering::Relaxed);
+        Self { start: None, next_us: if on { 0 } else { u64::MAX } }
+    }
+
+    #[inline]
+    fn wait(&mut self, cpu: &MetaCpu) {
+        if self.next_us == u64::MAX { return; }
+        let now = cpu.emulated_us();
+        if now >= self.next_us { self.sync(now); }
+    }
+
+    fn sync(&mut self, now: u64) {
+        self.next_us = now + Self::STEP_US;
+        let (wall, base) = *self.start.get_or_insert_with(|| (std::time::Instant::now(), now));
+        let (emulated, host) = (now.saturating_sub(base), wall.elapsed().as_micros() as u64);
+        if emulated > host { std::thread::sleep(std::time::Duration::from_micros(emulated - host)); }
+        else if host - emulated > Self::MAX_LAG_US { self.start = None; }
     }
 }
 
@@ -565,6 +603,7 @@ enum Commands {
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+    REALTIME.store(cli.realtime, std::sync::atomic::Ordering::Relaxed);
 
     match cli.command {
         Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs, gdb } => {
@@ -698,6 +737,7 @@ fn run_machine(
     let mut executed = 0u64;
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
+    let mut pacer = Pacer::new();
     loop {
         if max_instr > 0 && executed >= max_instr {
             println!("\nReached max instructions ({})", max_instr);
@@ -705,6 +745,7 @@ fn run_machine(
         }
 
         let reason = machine_step(&mut cpu, &mut gdb)?;
+        pacer.wait(&cpu);
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
@@ -851,6 +892,7 @@ fn run_flash(
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
     let mut next_drain = 1_000_000u64;
+    let mut pacer = Pacer::new();
     loop {
         // Run USB host simulation step
         if let Some(ref mut host) = usb_host {
@@ -873,6 +915,7 @@ fn run_flash(
         }
 
         let reason = machine_step(&mut cpu, &mut gdb)?;
+        pacer.wait(&cpu);
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
@@ -1085,6 +1128,7 @@ fn run_flash_rom(
     let ic0 = cpu.instruction_count;
     let mut next_print = 1_000_000u64;
     let mut next_drain = 1_000_000u64;
+    let mut pacer = Pacer::new();
     loop {
         if max_instr > 0 && executed >= max_instr {
             println!("
@@ -1144,6 +1188,7 @@ Reached max instructions ({})", max_instr);
         }
 
         let reason = machine_step(&mut cpu, &mut gdb)?;
+        pacer.wait(&cpu);
         // A step can run a whole block (METAEMU_JIT): count real instructions.
         executed = cpu.instruction_count - ic0;
 
