@@ -1,0 +1,62 @@
+# Kenwood CR-ST100S (FS2340-0000-0082): top view above the front view.
+# Panel positions come from the firmware's key table. Encoder 0 = NAVIGATE,
+# encoder 1 = VOLUME. The picture is drawn from fs2340-0082.svg.
+skin:
+  source_file: fs2340-0082.png
+  display_region: { x0: 0.36333, y0: 0.46106, x1: 0.64667, y1: 0.68673 }
+  buttons:
+    - button_id: "1"
+      keycode: f1
+      shape: { cx: 430, cy: 220, r: 24 }
+      panel: "ladder:2:6"
+    - button_id: "2"
+      keycode: f2
+      shape: { cx: 515, cy: 220, r: 24 }
+      panel: "ladder:2:5"
+    - button_id: "3"
+      keycode: f3
+      shape: { cx: 600, cy: 220, r: 24 }
+      panel: "ladder:2:2"
+    - button_id: "4"
+      keycode: f4
+      shape: { cx: 685, cy: 220, r: 24 }
+      panel: "ladder:2:1"
+    - button_id: "5"
+      keycode: f5
+      shape: { cx: 770, cy: 220, r: 24 }
+      panel: "ladder:2:0"
+    - button_id: "Mode"
+      keycode: tab
+      shape: { cx: 430, cy: 310, r: 24 }
+      panel: "ladder:2:7"
+    - button_id: "Menu"
+      keycode: m
+      shape: { cx: 515, cy: 310, r: 24 }
+      panel: "ladder:2:4"
+    - button_id: "Favorite"
+      keycode: f
+      shape: { cx: 600, cy: 310, r: 24 }
+      panel: "ladder:2:3"
+    - button_id: "Alarm"
+      keycode: a
+      shape: { cx: 685, cy: 310, r: 24 }
+      panel: "ladder:1:1"
+    - button_id: "Back"
+      keycode: backspace
+      shape: { cx: 770, cy: 310, r: 24 }
+      panel: "ladder:1:0"
+  rotary_buttons:
+    - label: navigate-select
+      cx: 985
+      cy: 265
+      r: 96
+      press_keycode: return
+      panel_encoder: 0
+      panel_press: "ladder:1:2"
+    - label: volume-standby
+      cx: 215
+      cy: 265
+      r: 96
+      press_keycode: s
+      panel_encoder: 1
+      panel_press: "ladder:1:3"

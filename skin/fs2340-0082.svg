@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1130" viewBox="0 0 1200 1130" font-family="DejaVu Sans, sans-serif">
+<defs>
+<linearGradient id="top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34363a"/><stop offset="1" stop-color="#232427"/></linearGradient>
+<linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b2c30"/><stop offset="1" stop-color="#1b1c1e"/></linearGradient>
+<radialGradient id="knob" cx=".4" cy=".35" r=".8"><stop offset="0" stop-color="#6a6d73"/><stop offset=".6" stop-color="#3b3d42"/><stop offset="1" stop-color="#1d1e20"/></radialGradient>
+<radialGradient id="btn" cx=".4" cy=".35" r=".8"><stop offset="0" stop-color="#8a8d94"/><stop offset="1" stop-color="#3f4146"/></radialGradient>
+<pattern id="cloth" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#151617"/><circle cx="2" cy="2" r="1.3" fill="#2c2d30"/><circle cx="6" cy="6" r="1.3" fill="#2c2d30"/></pattern>
+</defs>
+<rect width="1200" height="1130" fill="#0d0e10"/>
+<rect x="30" y="30" width="1140" height="420" rx="46" fill="url(#top)" stroke="#55585e" stroke-width="2"/>
+<text x="110" y="92" font-size="26" fill="#d5d7db">CR-ST100S</text><text x="110" y="116" font-size="13" fill="#9a9da3">SMART RADIO</text>
+<circle cx="215" cy="265" r="105" fill="#121315" stroke="#5a5d63"/><circle cx="215" cy="265" r="96" fill="url(#knob)"/><circle cx="215" cy="265" r="82" fill="none" stroke="#777a80" stroke-opacity=".5"/>
+<circle cx="985" cy="265" r="105" fill="#121315" stroke="#5a5d63"/><circle cx="985" cy="265" r="96" fill="url(#knob)"/><circle cx="985" cy="265" r="82" fill="none" stroke="#777a80" stroke-opacity=".5"/>
+<text x="215" y="405" font-size="15" fill="#d5d7db" text-anchor="middle">&#8722;   VOLUME   +</text><text x="985" y="405" font-size="15" fill="#d5d7db" text-anchor="middle">NAVIGATE</text>
+<g fill="none" stroke="#d5d7db" stroke-width="2.4" stroke-linecap="round"><path d="M95.5 163.5a9 9 0 1 0 13 0"/><path d="M102 158v11"/></g>
+<text x="1095" y="165" font-size="15" fill="#d5d7db" text-anchor="middle">OK / SCAN</text>
+<text x="430" y="185" font-size="15" fill="#d5d7db" text-anchor="middle">1</text><circle cx="430" cy="220" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/>
+<text x="515" y="185" font-size="15" fill="#d5d7db" text-anchor="middle">2</text><circle cx="515" cy="220" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/>
+<text x="600" y="185" font-size="15" fill="#d5d7db" text-anchor="middle">3</text><circle cx="600" cy="220" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/>
+<text x="685" y="185" font-size="15" fill="#d5d7db" text-anchor="middle">4</text><circle cx="685" cy="220" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/>
+<text x="770" y="185" font-size="15" fill="#d5d7db" text-anchor="middle">5</text><circle cx="770" cy="220" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/>
+<circle cx="430" cy="310" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/><text x="430" y="356" font-size="13" fill="#d5d7db" text-anchor="middle">MODE</text>
+<circle cx="515" cy="310" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/><text x="515" y="356" font-size="13" fill="#d5d7db" text-anchor="middle">MENU</text>
+<circle cx="600" cy="310" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/><text x="600" y="356" font-size="13" fill="#d5d7db" text-anchor="middle">FAVORITE</text>
+<circle cx="685" cy="310" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/><text x="685" y="356" font-size="13" fill="#d5d7db" text-anchor="middle">ALARM</text>
+<circle cx="770" cy="310" r="21" fill="url(#btn)" stroke="#121315" stroke-width="2"/><text x="770" y="356" font-size="13" fill="#d5d7db" text-anchor="middle">BACK</text>
+<rect x="30" y="490" width="1140" height="610" rx="30" fill="url(#front)" stroke="#55585e" stroke-width="2"/>
+<rect x="31" y="800" width="1138" height="262" fill="url(#cloth)"/><path d="M31 800H1169M31 1062H1169" stroke="#55585e"/>
+<rect x="370" y="510" width="460" height="275" rx="8" fill="#000" stroke="#3a3c40"/>
+<circle cx="406" cy="647" r="14" fill="#1c1d20" stroke="#4a4c51"/>
+<rect x="436" y="521" width="340" height="255" fill="#050505"/>
+</svg>
