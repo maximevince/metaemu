@@ -1225,6 +1225,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(modules) = &fs2340_modules {
         let skin = if no_skin { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
         let mut app = EmulatorApp::new_fs2340(modules, fs2340_update.as_deref(), 4, skin)?;
+        if let Some(folder) = std::env::var_os("METAEMU_USB_DIR").filter(|_| !no_usb) {
+            metaemu_core::fs2340::attach_usb_folder(&lock_emu(&app.emu).cpu, std::path::Path::new(&folder))?;
+        }
         if let Some(path) = &fs2340_state {
             app.flash_state = Some(metaemu_core::fs2340_flash::FlashState::open(&lock_emu(&app.emu).cpu, path)?);
         }

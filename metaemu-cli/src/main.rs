@@ -430,6 +430,10 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         flash_state: Option<PathBuf>,
 
+        /// Plug in a USB stick with the files of this folder (read-only)
+        #[arg(long, value_name = "DIR")]
+        usb_dir: Option<PathBuf>,
+
         /// Save the firmware's RGB565 panel output as a PPM image
         #[arg(long, value_name = "FILE")]
         panel_ppm: Option<PathBuf>,
@@ -489,10 +493,11 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::RunFs2340 { extracted, update_image, flash_dump, flash_state, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+        Commands::RunFs2340 { extracted, update_image, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, chain, thread, max_instr, step, breakpoint, dump_regs } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(
                 &extracted, chain, thread, update_image.as_deref(), flash_dump.as_deref(),
             )?;
+            if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
             let mut flash_state = flash_state
                 .map(|path| metaemu_core::fs2340_flash::FlashState::open(&cpu, &path)).transpose()?;
             if let Some(dir) = &panel_dir { std::fs::create_dir_all(dir)?; }

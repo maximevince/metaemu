@@ -33,7 +33,7 @@ of the controller at 0x04820000.
 | Watchdog and soft reset | 0x02015000 | - | unmapped; a reboot request hangs |
 | Always-on GPIO 0-4 | 0x02015500 | 73 | unmapped |
 | I2C master | 0x02013200 | 93 | unmapped; every transfer fails |
-| USB OTG controller, host mode | 0x02020000 | 96 | modelled with an empty port |
+| USB OTG controller, host mode | 0x02020000 | 96 | modelled, with a USB stick made from a folder |
 | Audio ports and DMA | 0x02013800, 0x02013a00, 0x02013e00, 0x02014000 | - | separate work |
 | DAB/FM front end | 0x02017000, 0x02055600, 0x0207f000, 0x02006000 | - | unmapped |
 | Chip identity words | 0x02013160-0x0201316c | - | unmapped, reads 0 |
@@ -146,10 +146,15 @@ transport b2048fd0-b204c000. Set-up values: GAHBCFG 0x2b, HCFG 4 (full speed
 only), GRXFSIZ 0x306, GNPTXFSIZ 0x01800306, HPTXFSIZ 0x03000486.
 
 The firmware requests a FIFO flush through GRSTCTL (0x02020010) and waits for
-the bit to clear. Without a model it waits forever (23.9 M reads in a boot to
-the wizard); `fs2340_usb.rs` now answers it.
-The model for the older module (`usb_ci.rs`, `usb_host.rs`) drives another
-controller. Its FAT32 image builder (`usb_host_fat32.rs`) can be reused.
+the bit to clear, without a timeout. DMA addresses count from the start of RAM:
+bus 0x02601a40 is CPU 0x32601a40.
+
+`fs2340_usb.rs` models the port, the host channels and their interrupts.
+`--usb-dir DIR` plugs in a read-only FAT32 stick with the files of a folder,
+through the mass storage device of `usb_host_fat32.rs`. The firmware enumerates
+it, reads its capacity and shows folders and files in the USB menu. The number
+of channels (GHWCFG2) and the size limits (GHWCFG3) are assumed values; the
+driver adapts to them. Isochronous and split transfers are not modelled.
 
 ## DAB and FM
 

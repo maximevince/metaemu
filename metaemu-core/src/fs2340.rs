@@ -11,7 +11,7 @@ use crate::hw::keytable::{self, KeyTable};
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
 use crate::peripherals::{
-    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc,
+    fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup, fs2340_usb::Fs2340Usb, fs2340_rtc::Fs2340Rtc, usb_host_fat32::MscDevice,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -184,7 +184,7 @@ pub fn load_fs2340_with_flash(
         Arc::new(Mutex::new(Fs2340AdcTrigger::new(adc))),
         Arc::new(Mutex::new(Fs2340KnobGpio::new())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
-        Arc::new(Mutex::new(Fs2340Usb::default())),
+        Arc::new(Mutex::new(Fs2340Usb::new(irq.clone()))),
         Arc::new(Mutex::new(Fs2340Rtc::new(irq.clone()))),
         Arc::new(Mutex::new(wlan_host)),
         gpio,
@@ -299,6 +299,17 @@ pub fn load_fs2340_with_flash(
         println!("[FS2340] starting T{} entry={:#010x} stack={:#010x}", t, entry, stack);
     }
     Ok(cpu)
+}
+
+/// Plug a USB stick with the files of `folder` (read-only) into the front port.
+pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
+    if !folder.is_dir() {
+        bail!("USB folder {} does not exist", folder.display());
+    }
+    let port = cpu.memory.get_peripheral(Fs2340Usb::BASE).context("this machine has no FS2340 USB port")?;
+    port.lock().unwrap().as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?
+        .attach(MscDevice::new(folder.to_owned()));
+    Ok(())
 }
 
 /// Size of the picture returned by [`panel_rgb`].
