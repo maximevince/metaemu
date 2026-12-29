@@ -686,6 +686,11 @@ pub struct MetaCpu {
     /// Instructions executed per thread before switching (round robin).
     pub timeslice: u32,
     slice_left: u32,
+    /// FS2340: cycles each thread still owes the others for native routines
+    /// that cost more than the rest of its slice.
+    slice_debt: [u64; NUM_HW_THREADS],
+    /// `cycle_count` when the current slice began.
+    slice_start: u64,
     decode: DecodeCache,
     pub last_fault: Option<Fault>,
     /// Unmodelled MMIO addresses already reported once.
@@ -1127,7 +1132,7 @@ impl MetaCpu {
         Self {
             irq_status, threads, active_thread: 0, cur_pc_width: 4, memory, irq_controller, fsb: None, cycle_count: 0, instruction_count: 0,
             breakpoints: HashMap::new(), single_step: false, stop_reason: StopReason::None,
-            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64,
+            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64, slice_debt: [0; NUM_HW_THREADS], slice_start: 0,
             decode: DecodeCache::default(), last_fault: None, mmio_seen: HashSet::new(), probe: std::env::var_os("METAEMU_PROBE").map(|_| Default::default()),
             trace: TraceRing::default(),
             trace_enabled: std::env::var_os("METAEMU_NO_TRACE_RING").is_none(),
@@ -3770,6 +3775,7 @@ impl MetaCpu {
             if th.running && !th.halted { self.active_thread = o; return; }
         }
         if self.slice_left > 0 { self.slice_left -= 1; return; }
+        if self.memory.fs2340 { self.settle_debt(); }
         // EXPERIMENTAL: kick-first arbitration. The full hardware priority
         // (kick, external triggers, TXPOLL bitmap) is still being verified.
         // META hardware threads issue concurrently, so a sticky background
@@ -3792,8 +3798,32 @@ impl MetaCpu {
         }) { self.active_thread = n as u8; self.slice_left = self.slice_for(n); return; } }
         for i in 1..=NUM_HW_THREADS {
             let n = (self.active_thread as usize + i) % NUM_HW_THREADS;
-            if self.threads[n].running && !self.threads[n].halted { self.active_thread = n as u8; self.slice_left = self.slice_for(n); return; }
+            if self.threads[n].running && !self.threads[n].halted && self.slice_debt[n] == 0 { self.active_thread = n as u8; self.slice_left = self.slice_for(n); return; }
         }
+    }
+
+    /// A native routine counts as one instruction but costs up to thousands of
+    /// cycles. The hardware threads share the core, so take that cost from the
+    /// slice and owe the rest to the other threads.
+    pub(super) fn charge_slice(&mut self, cycles: u32) {
+        let over = cycles.saturating_sub(self.slice_left);
+        self.slice_left = self.slice_left.saturating_sub(cycles);
+        self.slice_debt[self.active_thread as usize & 3] += over as u64;
+    }
+
+    /// End of a slice: its cycles pay what the other threads owe. A thread
+    /// that waits has no use for the time, and one without a rival owes nothing.
+    fn settle_debt(&mut self) {
+        let ran = self.cycle_count - self.slice_start;
+        self.slice_start = self.cycle_count;
+        if self.slice_debt == [0; NUM_HW_THREADS] { return; }
+        let me = self.active_thread as usize & 3;
+        let idle = self.threads[me].regs.waiting;
+        for n in (0..NUM_HW_THREADS).filter(|&n| n != me) {
+            self.slice_debt[n] = if idle { 0 } else { self.slice_debt[n].saturating_sub(ran) };
+        }
+        let free = |c: &Self, n: usize| c.threads[n].running && !c.threads[n].halted && c.slice_debt[n] == 0;
+        if !(0..NUM_HW_THREADS).any(|n| free(self, n)) { self.slice_debt = [0; NUM_HW_THREADS]; }
     }
 
     /// Per-thread time slice: METAEMU_SLICE=t0,t1,t2,t3 (instructions),

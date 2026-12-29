@@ -556,6 +556,7 @@ impl MetaCpu {
         self.hle.stats.entry(kind).or_default().0 += 1;
         // Charge the nominal cost to the timebase (applied by the next tick).
         self.pending_cycles = out.cycles;
+        if self.memory.fs2340 { self.charge_slice(out.cycles); }
         self.instruction_count += 1;
         self.cycle_count += out.cycles as u64;
         self.thread_cycles[self.active_thread as usize & 3] += out.cycles as u64;
