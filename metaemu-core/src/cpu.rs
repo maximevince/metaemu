@@ -5042,7 +5042,6 @@ impl MetaCpu {
 
     fn exec_get_set_ext(&mut self, w: u32, tp: &'static Template) -> Result<Flow> {
         let minor = (tp.opc >> 24) & 0xf;
-        if minor == 6 { bail!("MOV to RD (ext) not implemented"); }
         let is_get = minor == 7;
         let size = match (w >> 1) & 3 { 3 => 8, 2 => 4, 1 => 2, _ => 1 };
         let ru = short_unit(w >> 3);
@@ -5051,7 +5050,13 @@ impl MetaCpu {
         let bn = w & 1;
         let off = (sext((w >> 7) & 0xfff, 12) * size as i32) as u32;
         let addr = self.rd(bu, bn).unwrap().wrapping_add(off);
-        if is_get {
+        if minor == 6 {
+            // MOVx RD,[base+#off]: GET without a destination register, queued
+            // in the read pipeline like the MOVD RD,[Ax] form. The FS2340 SBC
+            // decoder uses it (0xA6800005 at 0x8089161C).
+            let v = match self.ld(addr, size) { Ok(v) => v, Err(e) => bail!("{}", e) };
+            self.active_regs().rd_fifo.borrow_mut().push_back(v);
+        } else if is_get {
             let (lo, hi) = match self.ld(addr, size) { Ok(v) => v, Err(e) => bail!("{}", e) };
             let j = self.wr(ru, rn, lo).map_err(anyhow::Error::msg)?;
             if size == 8 { let _ = self.wr(pair_unit(ru), rn, hi); }
