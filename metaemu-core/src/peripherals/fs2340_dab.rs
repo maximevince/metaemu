@@ -436,3 +436,121 @@ fn soft_bits(z: &[Complex; USEFUL], previous: &[Complex; USEFUL]) -> Box<[i8; SO
     }
     soft
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic noise for the test signals.
+    struct Noise(u64);
+    impl Noise {
+        fn bits(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+        /// Roughly normal, variance 1.
+        fn value(&mut self) -> f32 { (0..12).map(|_| self.bits() as f32 / (1u32 << 31) as f32).sum::<f32>() - 6.0 }
+    }
+
+    #[test]
+    fn transform_matches_its_definition() {
+        let mut noise = Noise(1);
+        let mut data = [Complex::default(); USEFUL];
+        for x in &mut data { *x = Complex { re: noise.value(), im: noise.value() }; }
+        let input = data;
+        fft(&mut data);
+        for k in [0, 1, 767, 1024, 2047] {
+            let expected: Complex = input.iter().enumerate().map(|(n, &x)| x * Complex::turn(-((k * n % USEFUL) as f64) / USEFUL as f64)).sum();
+            assert!((expected - data[k]).power() < 1e-3, "bin {k}");
+        }
+    }
+
+    #[test]
+    fn interleaver_uses_every_carrier_once() {
+        // 0, 511, 1010, 1353, 1716 by the rule for mode I, less 1024; 0 gives no carrier.
+        assert_eq!(interleaver()[..4], [-513, -14, 329, 692]);
+        let mut carriers = interleaver().to_vec();
+        carriers.sort_unstable();
+        assert_eq!(carriers, (-768..=768).filter(|&k| k != 0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frequency_comes_from_the_file_name() {
+        assert_eq!(khz_in_name(Path::new("/x/12A-223936kHz-2048k.cu8")), Some(223_936));
+        assert_eq!(khz_in_name(Path::new("recording.cu8")), None);
+    }
+
+    /// One transmission frame with random bits, and those bits per symbol.
+    fn frame(noise: &mut Noise) -> (Vec<Complex>, Vec<Vec<bool>>) {
+        let mut out = vec![Complex::default(); NULL_SYMBOL];
+        let mut z = [Complex::default(); USEFUL];
+        for &(k, turns) in phase_reference() { z[bin(k)] = quarter(Complex { re: 1.0, im: 0.0 }, turns); }
+        let mut sent = Vec::new();
+        for symbol in 1..SYMBOLS {
+            if symbol > 1 {
+                let bits: Vec<bool> = (0..SOFT_BITS).map(|_| noise.bits() & 1 != 0).collect();
+                for (n, &k) in interleaver().iter().enumerate() {
+                    let sign = |bit: bool| if bit { -std::f32::consts::FRAC_1_SQRT_2 } else { std::f32::consts::FRAC_1_SQRT_2 };
+                    z[bin(k)] = z[bin(k)] * Complex { re: sign(bits[n]), im: sign(bits[n + CARRIERS]) };
+                }
+                sent.push(bits);
+            }
+            // Inverse transform by conjugation.
+            let mut x = z.map(Complex::conj);
+            fft(&mut x);
+            out.extend((0..SYMBOL).map(|n| x[(n + USEFUL - GUARD) % USEFUL].conj()));
+        }
+        (out, sent)
+    }
+
+    /// Without prior knowledge of time and frequency the receiver returns the
+    /// bits of a noisy signal 3.25 kHz off the channel centre.
+    #[test]
+    fn a_generated_frame_is_received() {
+        const OFFSET: f64 = 3.25;
+        const FRAMES: usize = 4;
+        let mut noise = Noise(2);
+        let (signal, sent) = frame(&mut noise);
+        let mut bytes = Vec::new();
+        for n in 0..FRAMES * FRAME {
+            let x = signal[n % FRAME] * Complex::turn((OFFSET * n as f64 / USEFUL as f64).fract());
+            // 39 is the amplitude of the signal: 25 against noise of 5 per axis.
+            for v in [x.re, x.im] { bytes.push((v * 25.0 / 39.0 + 5.0 * noise.value() + 127.5).round().clamp(0.0, 255.0) as u8); }
+        }
+        let path = std::env::temp_dir().join(format!("metaemu-dab-{}-200000kHz.cu8", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let recording = Recording::open(path.to_str().unwrap());
+        // The open file outlives its name.
+        std::fs::remove_file(&path).unwrap();
+        let mut receiver = Receiver::default();
+        receiver.add(recording.unwrap());
+
+        assert!(!receiver.tune(Tuning { hz: 201.712e6, step: 1.0 }));
+        let mut tuning = Tuning { hz: 200e6, step: 1.0 };
+        assert!(receiver.tune(tuning));
+        let now = 300_123;
+        assert!(receiver.guard_correlation(now, USEFUL, GUARD, tuning) > 0.8);
+        assert!(receiver.guard_correlation(now, USEFUL / 2, GUARD / 2, tuning) < 0.1);
+
+        receiver.start_grid(now);
+        let steps = receiver.align(now, tuning, |_| 0);
+        receiver.window += (steps * SYMBOL) as f64;
+        for _ in 0..2 { receiver.next_symbol(tuning, true, NULL_SYMBOL); }
+        let offset = receiver.carrier_offset(tuning).expect("a phase reference");
+        assert!((offset - OFFSET).abs() < 0.02, "offset {offset}");
+
+        tuning.hz += offset * 1000.0;
+        while receiver.index() != 0 { receiver.next_symbol(tuning, true, NULL_SYMBOL); }
+        receiver.residual_offset();
+        for index in 0..SYMBOLS {
+            let symbol = receiver.next_symbol(tuning, true, NULL_SYMBOL);
+            assert_eq!(symbol.index, index);
+            assert_eq!(symbol.soft.is_some(), index > 1);
+            let Some(soft) = symbol.soft else { continue };
+            let wrong = soft.iter().zip(&sent[index - 2]).filter(|(&s, &bit)| (s < 0) != bit && s != 0).count();
+            assert!(wrong < SOFT_BITS / 500, "symbol {index}: {wrong} wrong bits");
+        }
+        assert!(receiver.late().abs() <= 1, "late by {}", receiver.late());
+        assert!(receiver.residual_offset().abs() < 0.02);
+    }
+}
