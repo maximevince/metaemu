@@ -399,6 +399,37 @@ enum Commands {
         #[arg(long = "audio-wav", value_name = "FILE")]
         audio_wav: Option<PathBuf>,
     },
+
+    /// Boot the FS2340 application image from extracted decoded modules (HLE)
+    RunFs2340 {
+        /// Directory produced by extract_fs2340_modules.py
+        #[arg(long, value_name = "DIR")]
+        extracted: PathBuf,
+
+        /// Chain index to load (default 0 = resident application chain)
+        #[arg(long, default_value_t = 0)]
+        chain: usize,
+
+        /// Startup thread (0 = meta_t0, 1 = meta_t1, 2 = both)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
+        thread: u8,
+
+        /// Maximum instructions to execute (0 = unlimited)
+        #[arg(short, long, default_value = "0")]
+        max_instr: u64,
+
+        /// Enable single-step mode
+        #[arg(short, long)]
+        step: bool,
+
+        /// Breakpoint address (can specify multiple)
+        #[arg(short = 'b', long)]
+        breakpoint: Vec<u32>,
+
+        /// Dump register state on stop
+        #[arg(long)]
+        dump_regs: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -408,6 +439,10 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs } => {
             run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs)
+        }
+        Commands::RunFs2340 { extracted, chain, thread, max_instr, step, breakpoint, dump_regs } => {
+            let cpu = metaemu_core::fs2340::load_fs2340_extracted(&extracted, chain, thread)?;
+            run_machine(cpu, max_instr, step, breakpoint, dump_regs)
         }
         Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav } => {
             run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav)
@@ -449,8 +484,17 @@ fn run_ram(
     let (path, cfg) = metaemu_core::hw::select(hw.as_deref(), id.as_deref())?;
     println!("[BOOT] machine: {} ({})", cfg.id, path.display());
     let map_str = map_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
-    let mut cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
+    let cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
+    run_machine(cpu, max_instr, step, breakpoints, dump_regs)
+}
 
+fn run_machine(
+    mut cpu: MetaCpu,
+    max_instr: u64,
+    step: bool,
+    breakpoints: Vec<u32>,
+    dump_regs: bool,
+) -> anyhow::Result<()> {
     for bp in breakpoints {
         cpu.add_breakpoint(bp);
         println!("Breakpoint at {:08X}", bp);

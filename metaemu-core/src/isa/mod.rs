@@ -1,5 +1,6 @@
 //! META instruction set: opcode table (generated from binutils metag.h) and decoder.
 mod opcodes_gen;
+pub mod minim;
 pub use opcodes_gen::OPTAB;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -453,6 +453,9 @@ pub struct ProbeStat {
 pub struct MetaCpu {
     pub threads: [ThreadContext; NUM_HW_THREADS],
     pub active_thread: u8,
+    /// Width in PC bytes of the instruction currently being executed (4 for a
+    /// normal META/most MiniM instructions, 8 for a 2-halfword MiniM one).
+    cur_pc_width: u32,
     pub memory: Memory,
     pub irq_controller: Arc<Mutex<crate::peripherals::SystemIrqController>>,
     /// Lock-free IRQ controller summary (avoids a mutex per instruction).
@@ -895,7 +898,7 @@ impl MetaCpu {
         let mut threads: [ThreadContext; NUM_HW_THREADS] = Default::default();
         threads[0].running = true;
         Self {
-            irq_status, threads, active_thread: 0, memory, irq_controller, fsb: None, cycle_count: 0, instruction_count: 0,
+            irq_status, threads, active_thread: 0, cur_pc_width: 4, memory, irq_controller, fsb: None, cycle_count: 0, instruction_count: 0,
             breakpoints: HashMap::new(), single_step: false, stop_reason: StopReason::None,
             boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64,
             decode: DecodeCache::default(), last_fault: None, mmio_seen: HashSet::new(), probe: std::env::var_os("METAEMU_PROBE").map(|_| Default::default()),
@@ -1027,8 +1030,122 @@ impl MetaCpu {
     pub fn active_regs(&mut self) -> &mut RegisterFile { &mut self.threads[self.active_thread as usize].regs }
     pub fn active_regs_ref(&self) -> &RegisterFile { &self.threads[self.active_thread as usize].regs }
 
+    /// Configure an FS2340 (Venice X) HLE boot: disable the FS2026-only fast
+    /// paths and start one or two hardware threads at their compact entries.
+    pub fn start_fs2340(&mut self, threads: &[(u8, u32, u32)]) {
+        self.jit_on = false;
+        self.icache_on = false;
+        for th in self.threads.iter_mut() {
+            th.running = false;
+            th.halted = false;
+        }
+        for &(thread, entry, stack) in threads {
+            let t = (thread as usize) % NUM_HW_THREADS;
+            let th = &mut self.threads[t];
+            th.running = true;
+            th.regs.pc = entry;
+            th.regs.a0[0] = stack;
+            th.regs.ct[0] = 1;              // TXENABLE: thread enabled
+            th.regs.ct[29] |= 0x80;         // TXPRIVEXT.MINIMENABLE
+            if self.active_thread == t as u8 || threads.len() == 1 {
+                self.active_thread = t as u8;
+            }
+        }
+        self.cur_pc_width = 4;
+        self.set_boot_stage(BootStage::CRT0);
+    }
+
+    /// Replay the FS2340 loader's kind-5 initialization script through the
+    /// normal CPU store path (MMIO register store and per-thread UCTREG ports).
+    pub fn apply_fs2340_setup(&mut self, writes: &[(u32, u32)]) {
+        for &(addr, value) in writes {
+            if let Err(e) = self.st32(addr, value) {
+                eprintln!("[FS2340] setup write {addr:#010x} <- {value:#010x} failed: {e}");
+            }
+        }
+    }
+
+    #[inline]
+    fn minim_enabled_at(&self, pc: u32) -> bool {
+        // TXPRIVEXT bit 7 = MiniM enable (Linux arch/metag tbx.h).
+        if (self.active_regs_ref().ct[29] & 0x80) == 0 { return false; }
+        // Small MiniM window: (pc & 0x00900000) == 0x00900000
+        if (pc & 0x0090_0000) == 0x0090_0000 { return true; }
+        // Large MiniM: lower half of the 32 MiB region (bit 23 clear)
+        (pc & 0x0080_0000) == 0
+    }
+
+    #[inline]
+    fn minim_linear(pc: u32) -> u32 {
+        if (pc & 0x0090_0000) == 0x0090_0000 {
+            // Small MiniM: 2 MiB window (METAG_LINPC)
+            (pc & 0xffe0_0000).wrapping_add((pc & 0x001f_fffc) >> 1)
+        } else {
+            // Large MiniM: 4 MiB window (METAG_LINPC)
+            (pc & 0xff80_0000).wrapping_add((pc & 0x007f_fffc) >> 1)
+        }
+    }
+
+    fn fetch_fs2340_instruction(&mut self, pc: u32) -> Result<(u32, u32), String> {
+        if !self.minim_enabled_at(pc) {
+            // Plain META32 code; the memory layer handles the 0xb... alias.
+            return Ok((self.memory.read32(pc).map_err(|e| e.to_string())?, 4));
+        }
+        let linear = Self::minim_linear(pc);
+        let read_hw = |mem: &Memory, a: u32| -> Result<u16, String> {
+            Ok(u16::from_le_bytes([
+                mem.read8(a).map_err(|e| e.to_string())?,
+                mem.read8(a.wrapping_add(1)).map_err(|e| e.to_string())?,
+            ]))
+        };
+        let first = read_hw(&self.memory, linear)?;
+        let words = crate::isa::minim::instruction_words(first);
+        let second = if words == 2 { Some(read_hw(&self.memory, linear.wrapping_add(2))?) } else { None };
+        let decoded = second.and_then(|second| {
+            let prefix = u32::from(first);
+            let core = u32::from(second);
+            // Extended ANDcc/ORcc/XORcc with operand replacement (HTP TRM
+            // 3.3.13/39/59). Match before the old table's broader logic row.
+            if prefix & 0xe000 == 0xe000 && core & 0x0c01 == 0x0401
+                && matches!(core >> 12, 2..=4)
+            {
+                let flags = (prefix & 0x1000) << 15;
+                let unit = (core & 0x0200) << 15;
+                let dest = ((prefix >> 8) & 15) << 19;
+                let source1 = ((prefix >> 5) & 7) << 14;
+                let source2 = (prefix & 31) << 9;
+                return Some(((core & 0xf000) << 16 | 0x0400_0000 | flags | unit
+                    | dest | source1 | source2 | (core & 0x01ff), 2));
+            }
+            if first & 0xff00 == 0xb300 && core & 0xc201 == 0x4201 {
+                // Long MOVTT uses the unit-to-unit register fields. Model the
+                // register transfer without emitting a hardware trace record.
+                let source = u32::from((first >> 4) & 15);
+                let dest = u32::from(first & 15);
+                return Some((0xa300_0000 | (source << 19) | (dest << 14) | (core & 0x3dfe), 2));
+            }
+            None
+        }).or_else(|| crate::isa::minim::decode(first, second));
+        let Some((mut core, n)) = decoded else {
+            return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
+        };
+        // Imagination's QEMU MiniM table can leave bits which the META GP ALU
+        // decoder ignores (bits 1..8 of the non-conditional register form) set.
+        // GNU binutils templates require those bits to be zero; normalize when
+        // that is the only reason the core word does not match a template.
+        if crate::isa::lookup(core).is_none() {
+            let norm = core & !0x1fe;
+            if crate::isa::lookup(norm).is_some() { core = norm; }
+        }
+        Ok((core, 4 * n as u32))
+    }
+
     pub fn fetch_instruction(&mut self) -> Result<u32, MemError> {
         let pc = self.active_regs_ref().pc;
+        if self.memory.fs2340 {
+            return self.fetch_fs2340_instruction(pc).map(|(w, _)| w)
+                .map_err(|e| MemError::Peripheral(e));
+        }
         self.memory.read32(pc)
     }
 
@@ -1047,7 +1164,7 @@ impl MetaCpu {
             U_CT => r.ct[n],
             // Reading PC yields the address of the next instruction: this is what
             // makes `SWAP PC,D1RtP` work as a call (verified on the CRT0 ctor loop).
-            U_PC => if n == 0 { r.pc.wrapping_add(4) } else { r.pcx },
+            U_PC => if n == 0 { r.pc.wrapping_add(self.cur_pc_width) } else { r.pcx },
             U_RD => r.rd_fifo.borrow_mut().pop_front().map(|(lo, _)| lo).unwrap_or(0),
             U_TR => match n & 7 {
                 4 => r.tr[0] & r.tr[1], // TXPOLL  = TXSTAT  & TXMASK
@@ -1168,6 +1285,15 @@ impl MetaCpu {
     /// Unmodelled MMIO read: last written value plus identified status bits.
     fn mmio_read(&self, a: u32) -> u32 {
         let v = self.mmio_regs.get(&a).copied().unwrap_or(0);
+        if self.memory.fs2340 {
+            // FS2340 system-controller status bits: the bulk init script writes
+            // the control registers (with delays) and the startup code polls
+            // these ready bits before continuing.
+            match a {
+                0x0201_3188 => return v | 1,
+                _ => {}
+            }
+        }
         // META MMU linear table window 0x05000000..0x05FFFFFF: one 32-bit PTE
         // per 4 KiB page; local tables at thread*0x200000, global table at
         // +0x800000 (VA bit 31). The kernel's software walk (0x8002322C) and
@@ -1398,7 +1524,7 @@ impl MetaCpu {
     // ---------------- main step ----------------
     pub fn step(&mut self) -> Result<StopReason> {
         self.step_prologue();
-        if self.jit_on && !self.single_step && self.pinned.is_none() && !self.dbg_any { return self.fast_run(); }
+        if self.jit_on && !self.memory.fs2340 && !self.single_step && self.pinned.is_none() && !self.dbg_any { return self.fast_run(); }
         self.step_body()
     }
 
@@ -2163,27 +2289,44 @@ impl MetaCpu {
                 return Ok(self.stop_reason);
             }
         }
-        let ici = ((pc >> 2) & 0xFFFF) as usize;
-        let gen = self.memory.code_gen[(pc >> 12) as usize];
-        let epoch = self.memory.code_epoch;
-        let e = self.icache[ici];
-        let ic_hit = self.icache_on && e.0 == pc && e.3 == gen && e.4 == epoch;
-        let ic_tpl = if ic_hit { Some(e.2) } else { None };
-        let insn = if ic_hit { Ok(e.1) } else { self.memory.read32(pc) };
-        let insn = match insn {
-            Ok(v) => {
-                if !ic_hit && self.icache_on && pc & 3 == 0 && self.memory.is_plain_mem(pc) {
-                    let tp = self.decode.get(v);
-                    self.icache[ici] = (pc, v, tp, gen, epoch);
+        let pc_width;
+        let mut ic_tpl: Option<Option<&'static Template>> = None;
+        let insn = if self.memory.fs2340 {
+            match self.fetch_fs2340_instruction(pc) {
+                Ok((w, width)) => { pc_width = width; w }
+                Err(what) => {
+                    self.last_fault = Some(Fault { pc, insn: 0, what: what.clone() });
+                    self.stop_reason = StopReason::InvalidInstruction(0);
+                    eprintln!("[FS2340] fetch/decode failed: {}", what);
+                    return Ok(self.stop_reason);
                 }
-                v
             }
-            Err(e) => {
-                self.last_fault = Some(Fault { pc, insn: 0, what: format!("instruction fetch: {}", e) });
-                self.stop_reason = StopReason::Exception(ExceptionKind::MemoryFault);
-                return Ok(self.stop_reason);
-            }
+        } else {
+            let ici = ((pc >> 2) & 0xFFFF) as usize;
+            let gen = self.memory.code_gen[(pc >> 12) as usize];
+            let epoch = self.memory.code_epoch;
+            let e = self.icache[ici];
+            let ic_hit = self.icache_on && e.0 == pc && e.3 == gen && e.4 == epoch;
+            ic_tpl = if ic_hit { Some(e.2) } else { None };
+            let insn = if ic_hit { Ok(e.1) } else { self.memory.read32(pc) };
+            let v = match insn {
+                Ok(v) => {
+                    if !ic_hit && self.icache_on && pc & 3 == 0 && self.memory.is_plain_mem(pc) {
+                        let tp = self.decode.get(v);
+                        self.icache[ici] = (pc, v, tp, gen, epoch);
+                    }
+                    v
+                }
+                Err(e) => {
+                    self.last_fault = Some(Fault { pc, insn: 0, what: format!("instruction fetch: {}", e) });
+                    self.stop_reason = StopReason::Exception(ExceptionKind::MemoryFault);
+                    return Ok(self.stop_reason);
+                }
+            };
+            pc_width = 4;
+            v
         };
+        self.cur_pc_width = pc_width;
         // Instruction trace with disassembly (opt-in: METAEMU_TRACE_INSN)
         // METAEMU_CALLWATCH=addr[,addr...] (hex): log entries to these PCs with
         // caller (D1RtP) and the first three arguments.
@@ -2620,7 +2763,7 @@ impl MetaCpu {
         match flow {
             Flow::Next => {
                 let r = &mut self.threads[t].regs;
-                let mut np = pc.wrapping_add(4);
+                let mut np = pc.wrapping_add(pc_width);
                 // TXL1/TXL2 hardware loops (CT.5/6/7 and CT.8/9/10 = START/
                 // END/COUNT): the body START..END executes COUNT+1 times;
                 // falling through END with COUNT != 0 decrements COUNT and
@@ -3279,10 +3422,11 @@ impl MetaCpu {
                 if let Some(saved) = self.threads[me].isr_saved_d1_5.take() {
                     self.threads[me].regs.d1[5] = saved;
                 }
+                let width = self.cur_pc_width;
                 let r = self.active_regs();
                 r.istat = false;
                 let target = r.pcx;
-                r.pcx = pc.wrapping_add(4);
+                r.pcx = pc.wrapping_add(width);
                 return Ok(Flow::Jump(target));
             }
             // Inter-thread locks: single-host emulation, nothing to arbitrate.
@@ -3331,7 +3475,7 @@ impl MetaCpu {
             Enc::Callr => {
                 let reg_unit = short_unit(w >> 3);
                 let off = sext((w >> 5) & 0x7ffff, 19).wrapping_mul(4);
-                let _ = self.wr(reg_unit, w & 7, pc.wrapping_add(4));
+                let _ = self.wr(reg_unit, w & 7, pc.wrapping_add(self.cur_pc_width));
                 Ok(Flow::Jump(pc.wrapping_add(off as u32)))
             }
             Enc::Jump => {
@@ -3340,7 +3484,7 @@ impl MetaCpu {
                 let base = self.rd(unit, no).unwrap_or(0);
                 let target = base.wrapping_add((w >> 3) & 0xffff);
                 if tp.name == "CALL" {
-                    let _ = self.wr(unit, no, pc.wrapping_add(4));
+                    let _ = self.wr(unit, no, pc.wrapping_add(self.cur_pc_width));
                 }
                 Ok(Flow::Jump(target))
             }
@@ -3428,7 +3572,7 @@ impl MetaCpu {
                 let a = if su == U_PC { pc } else { self.rd(su, sn).unwrap_or(0) };
                 // SWAP PC,D1RtP acts as a call: the non-PC register gets the
                 // return address (PC+4, the delay-slot successor).
-                let b = if du == U_PC { pc.wrapping_add(4) } else { self.rd(du, dn).unwrap_or(0) };
+                let b = if du == U_PC { pc.wrapping_add(self.cur_pc_width) } else { self.rd(du, dn).unwrap_or(0) };
                 if su == U_PC { self.active_regs().pc = b; } else { self.wr(su, sn, b).map_err(anyhow::Error::msg)?; }
                 if du == U_PC { self.active_regs().pc = a; } else { self.wr(du, dn, a).map_err(anyhow::Error::msg)?; }
                 let np = self.active_regs_ref().pc;
