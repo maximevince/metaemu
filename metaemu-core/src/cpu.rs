@@ -485,6 +485,20 @@ mod fs2340_cpu_tests {
     }
 
     #[test]
+    fn fs2340_irqenc_numbers_a_kick_that_joins_a_halt() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.wr(U_TR, 3, 0x207).unwrap();
+        cpu.threads[0].regs.tr[2] = 4;
+        cpu.check_triggers();
+        assert_eq!(cpu.rd(U_CT, 28).unwrap() >> 24, 2);
+        cpu.threads[0].regs.tr[2] |= 2;
+        assert_eq!(cpu.rd(U_CT, 28).unwrap() >> 24, 1);
+    }
+
+    #[test]
     fn fs2340_blocking_txstat_read_consumes_one_kick() {
         let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
         memory.fs2340 = true;
@@ -1354,6 +1368,17 @@ impl MetaCpu {
             // each thread's own T<n>KICKI address from it (0x80022458).
             U_CT if n == 0 => (r.ct[0] & !0x700) | ((self.active_thread as u32 & 7) << 8),
             U_CT if n == 2 => (r.ct[2] & !0x1_0000) | (r.istat as u32) << 16,
+            U_CT if n == 28 && self.memory.fs2340 => {
+                // TXDIVTIME.IRQENC (bits 27..24) follows the pending triggers.
+                // The interrupt handler masks HALT (bit 2) out of TXSTATI and
+                // looks the rest up by IRQENC (0x809060dc..0x80906174), so a
+                // kick that arrives while a blocking SWITCH is being handled
+                // must be numbered 1. A stale 2 selects an unused signal.
+                match r.tr[2] & r.tr[3] & 0xfffb {
+                    0 => r.ct[n],
+                    pending => r.ct[n] & !0x0f00_0000 | pending.ilog2() << 24,
+                }
+            }
             U_CT => r.ct[n],
             // Reading PC yields the address of the next instruction: this is what
             // makes `SWAP PC,D1RtP` work as a call (verified on the CRT0 ctor loop).
