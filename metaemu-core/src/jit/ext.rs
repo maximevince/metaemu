@@ -48,6 +48,7 @@ pub enum Xop {
     /// DSP ALU, major 0..4 or 6 (`mulw`: 16x16).
     DAlu { w: u32, major: u32, args: u32, mulw: bool },
     DShift { w: u32, left: bool, arith: bool },
+    DMinMax { w: u32, max: bool },
     /// H11 template definition (DaOpPaMe 't' instruction): recorded in slot n.
     TDef { n: u32, w: u32, tp: usize, mac: bool },
     /// H11 template execution for definition `dw`.
@@ -58,18 +59,22 @@ pub enum Xop {
 pub struct Tm {
     pub n: u32, pub o: [u32; 4], pub dw: u32, pub daop_only: bool,
     pub major: u32, pub args: u32,
-    /// major 5: (left, arith); major 7: 0 NORM, 1 ABS, 2 NEG, 3 copy.
+    /// major 5: (left, arith); major 7: 0 NORM, 1 ABS, 2 NEG, 3 copy, 4 MIN, 5 MAX.
     pub sh: (bool, bool), pub bit: u32,
+    /// FS2340: `DH` (only the primary unit accesses memory), 16-bit memory
+    /// operands, halved ADD or SUB.
+    pub half: bool, pub word: bool, pub halved: bool,
 }
 
-pub fn template(w: u32, tp: &Template, dw: u32, dtp: &Template) -> Option<Xop> {
+pub fn template(w: u32, tp: &Template, dw: u32, dtp: &Template, fs2340: bool) -> Option<Xop> {
     let major = dtp.opc >> 28;
     if major > 7 { return None; }
     let sh = if major == 5 { shift_kind(dtp.name)? } else { (false, false) };
-    let bit = match dtp.name { "NORM" => 0, "ABS" => 1, "NEG" => 2, _ => 3 };
+    let bit = match dtp.name { "NORM" => 0, "ABS" => 1, "NEG" => 2, "MIN" if fs2340 => 4, "MAX" if fs2340 => 5, _ => 3 };
     Some(Xop::Tmpl(Tm {
         n: tp.opc & 0xf, o: [(w >> 19) & 31, (w >> 14) & 31, (w >> 9) & 31, (w >> 4) & 31],
         dw, daop_only: (w >> 24) & 0xf == 3, major, args: dtp.args, sh, bit,
+        half: fs2340 && (w >> 24) & 0xf == 5, word: fs2340 && dw & if major == 5 { 0x20 } else { 1 } != 0, halved: fs2340 && major <= 1 && dw & 0x20 != 0,
     }))
 }
 
@@ -211,6 +216,8 @@ fn bitop(w: u32, tp: &Template) -> Option<Xop> {
     })
 }
 
+fn d_unit(w: u32) -> u32 { if (w >> 24) & 1 != 0 { U_D1 } else { U_D0 } }
+
 fn dsp(w: u32, tp: &Template) -> Option<Xop> {
     if tp.enc != Enc::Dalu || tp.cond || (tp.args >= 0x8000 && w & 0x0200_0002 != 2) || !crate::cpu::jit_dsp_ok() { return None; }
     let major = tp.opc >> 28;
@@ -230,6 +237,7 @@ fn dsp(w: u32, tp: &Template) -> Option<Xop> {
             else if !imm2 && src >= 20 { return None; }
             Some(Xop::DMov9 { w, to_dsp })
         }
+        7 if matches!(tp.name, "MIN" | "MAX") => Some(Xop::DMinMax { w, max: tp.name == "MAX" }),
         7 => bitop(w, tp),
         5 => {
             if cond { return None; }
@@ -243,7 +251,8 @@ fn dsp(w: u32, tp: &Template) -> Option<Xop> {
                 sel == 2
             } { return Some(Xop::DRd { unit1: (w >> 24) & 1 != 0, dn: (w >> 19) & 31, dual: w & 0x10 != 0 }); }
             if tp.args & 0x08 != 0 && ((w >> 6) & 5) == 5 { return None; } // XACC
-            if cond || (w & 1 != 0 && !imm) { return None; }
+            if cond { return None; }
+            if w & 1 != 0 && !imm { reg_b(w, d_unit(w), (w >> 9) & 31)?; }
             let mulw = tp.name.starts_with("MULW");
             if major == 6 && !tp.name.starts_with("MUL") { return None; }
             Some(Xop::DAlu { w, major, args: tp.args, mulw })
@@ -694,6 +703,21 @@ mod emit {
         match major { 0 => b.ins().iadd(x, y), 1 => b.ins().isub(x, y), 2 => b.ins().band(x, y), 3 => b.ins().bor(x, y), _ => b.ins().bxor(x, y) }
     }
 
+    /// ADD or SUB, halved without overflow (`cpu::half_add`, `half_sub`).
+    fn half_sum(b: &mut B, major: u32, x: Value, y: Value) -> Value {
+        let x = b.ins().sextend(types::I64, x);
+        let y = b.ins().sextend(types::I64, y);
+        let v = alu(b, major, x, y);
+        let v = b.ins().sshr_imm(v, 1);
+        b.ins().ireduce(types::I32, v)
+    }
+    /// `cpu::words`: one or two sign-extended halfwords.
+    fn words(b: &mut B, v: Value, size: u32) -> (Value, Value) {
+        let lo = b.ins().ireduce(types::I16, v);
+        let lo = b.ins().sextend(types::I32, lo);
+        (lo, if size == 4 { b.ins().sshr_imm(v, 16) } else { i32c(b, 0) })
+    }
+
     /// Block reached when op `k` could not run natively (not plain RAM). The
     /// first op of a trace entered right after the step prologue is executed
     /// here by the interpreter helper; otherwise the trace exits before it.
@@ -737,7 +761,8 @@ mod emit {
                 let ov = e.src(b, off);
                 let sum = b.ins().iadd(bv, ov);
                 let addr = if ua && pp { bv } else { sum };
-                let (lo, hi) = e.load(b, addr, size, fail);
+                let (mut lo, mut hi) = e.load(b, addr, size, fail);
+                if e.fs2340 && view == crate::cpu::RAMX && matches!(size, 2 | 4) { (lo, hi) = words(b, lo, size); }
                 let lo = match view {
                     24 => b.ins().band_imm(lo, 0xff),
                     25 => b.ins().band_imm(lo, 0xffff),
@@ -814,6 +839,11 @@ mod emit {
                 let o1z = major <= 1 && (w >> 2) & 1 != 0 && !(imm && e.fs2340); // L flag of the immediate form
                 let acc_dest = (16..20).contains(&dn) && args & 0x10 != 0 && w & 0x84 != 0;
                 let acc2 = (16..20).contains(&s2n) && (w >> 7) & 1 != 0 && args & 0x02 != 0;
+                // Second source from another unit (primary unit only), or from
+                // an accumulator (`MetaCpu::dsp_mov_acc`).
+                let other = if w & 1 != 0 && !imm { reg_b(w, d(p1), s2n) } else { None };
+                let mov_acc = e.fs2340 && major <= 1 && args & 0x40 != 0 && w & 0x81 == 0x80 && (16..20).contains(&s2n);
+                let halved = e.fs2340 && major <= 1 && !imm && w & 0x20 != 0;
                 let one = |b: &mut B, u: bool| -> (Value, Value, Value) {
                     let (x, y);
                     if imm {
@@ -826,12 +856,19 @@ mod emit {
                         // even when o1z then replaces it by 0 -- primary unit only.
                         let xv = if o1z && u != p1 { i32c(b, 0) } else { e.opr(b, u, s1n) };
                         x = if o1z { i32c(b, 0) } else { xv };
-                        y = if acc2 { let a = e.acc(b, u, s2n - 16); b.ins().ireduce(types::I32, a) } else { e.opr(b, u, s2n) };
+                        y = if let Some(s) = other { e.src(b, s) }
+                            else if !acc2 && mov_acc {
+                                let a = e.acc(b, u, s2n - 16);
+                                let (sat, low) = (clamp32(b, a), b.ins().ireduce(types::I32, a));
+                                let tm = e.ct(b, 1);
+                                let on = b.ins().band_imm(tm, 0x10);
+                                b.ins().select(on, sat, low)
+                            } else if acc2 { let a = e.acc(b, u, s2n - 16); b.ins().ireduce(types::I32, a) } else { e.opr(b, u, s2n) };
                     }
                     let r = if major == 6 {
                         if mulw { let a = b.ins().band_imm(x, 0xffff); let c = b.ins().band_imm(y, 0xffff); b.ins().imul(a, c) }
                         else { let p = e.product(b, x, y); b.ins().ireduce(types::I32, p) }
-                    } else { alu(b, major, x, y) };
+                    } else if halved { half_sum(b, major, x, y) } else { alu(b, major, x, y) };
                     (x, y, r)
                 };
                 let put = |b: &mut B, u: bool, r: Value| {
@@ -839,8 +876,8 @@ mod emit {
                     else { e.opw(b, u, dn, r); }
                 };
                 let (x, y, r) = one(b, p1);
-                if (w >> 27) & 1 != 0 && major <= 4 { set_flags(b, major, x, y, r); }
-                let dual = if imm { w & 4 != 0 && major <= 4 && dn < 16 } else { w & 0x10 != 0 };
+                if (w >> 27) & 1 != 0 && major <= 4 && !halved { set_flags(b, major, x, y, r); }
+                let dual = if imm { w & 4 != 0 && major <= 4 && dn < 16 } else { w & 0x10 != 0 && other.is_none() };
                 if dual { let (_, _, r2) = one(b, !p1); put(b, !p1, r2); }
                 put(b, p1, r);
             }
@@ -861,11 +898,14 @@ mod emit {
                     }
                     return;
                 }
+                // Codes above 15 are DSP RAM operands on the FS2340.
+                let get = |b: &mut B, u: bool, n: u32| if e.fs2340 { e.opr(b, u, n) } else { e.r(b, d(u), n) };
+                let put = |b: &mut B, u: bool, v: Value| if e.fs2340 { e.opw(b, u, dn, v) } else { e.w(b, d(u), dn, v) };
                 let one = |b: &mut B, u: bool| -> (Value, Value) {
-                    let a = e.r(b, d(u), s1n);
+                    let a = get(b, u, s1n);
                     let r = if imm {
                         if left { b.ins().ishl_imm(a, s2n as i64) } else if arith { b.ins().sshr_imm(a, s2n as i64) } else { b.ins().ushr_imm(a, s2n as i64) }
-                    } else { let c = e.r(b, d(u), s2n); dshift(b, left, arith, a, c) };
+                    } else { let c = get(b, u, s2n); dshift(b, left, arith, a, c) };
                     (a, r)
                 };
                 let (a, r) = one(b, p1);
@@ -881,8 +921,18 @@ mod emit {
                     }
                     e.nz(b, r, r);
                 }
-                if dual { let (_, r2) = one(b, !p1); e.w(b, d(!p1), dn, r2); }
-                e.w(b, d(p1), dn, r);
+                if dual { let (_, r2) = one(b, !p1); put(b, !p1, r2); }
+                put(b, p1, r);
+            }
+            Xop::DMinMax { w, max } => {
+                let first = (w >> 24) & 1 != 0;
+                let units: &[bool] = if w & 0x10 != 0 { &[first, !first] } else { &[first] };
+                for &u in units {
+                    let x = e.opr(b, u, (w >> 14) & 31);
+                    let y = e.opr(b, u, (w >> 9) & 31);
+                    let r = if max { b.ins().smax(x, y) } else { b.ins().smin(x, y) };
+                    e.opw(b, u, (w >> 19) & 31, r);
+                }
             }
             Xop::TDef { n, w, tp, mac } => {
                 let n = n as usize;
@@ -908,8 +958,13 @@ mod emit {
         let acc_s1 = !dacc && t.major == 5 && dw & 1 != 0;
         let acc_s2 = !dacc && t.major != 5 && t.args & 0x02 != 0 && (dw >> 7) & 1 != 0;
         let mem = !t.daop_only && !dspram;
-        let desc = dual && unit1;
-        let size = if dual { 8 } else { 4 };
+        // Units with a memory operand.
+        let primary = [unit1];
+        let mem_units: &[bool] = if t.half { &primary } else { units };
+        let pair = mem_units.len() == 2;
+        let desc = pair && unit1;
+        let slot = if t.word { 2 } else { 4 };
+        let size = slot * mem_units.len() as u32;
 
         let run = b.create_block();
         let gw = b.ins().load(types::I32, e.fl, e.regs, (offset_of!(RegisterFile, tdef_w) + 4 * n) as i32);
@@ -927,7 +982,10 @@ mod emit {
         if mem {
             let bv = e.r(b, au, bn);
             base = Some(bv);
-            if load { fetched = Some(e.load(b, bv, size, slow)); }
+            if load {
+                let (l, h) = e.load(b, bv, size, slow);
+                fetched = Some(if t.word { words(b, l, size) } else { (l, h) });
+            }
             else {
                 let l = i32c(b, size);
                 let one = i32c(b, 1);
@@ -951,7 +1009,7 @@ mod emit {
         }
         let mut memval = [None; 2];
         if !t.daop_only && dspram && load {
-            for &u in units {
+            for &u in mem_units {
                 let p = e.dram(b, u, (dw >> 19) & 31, false);
                 memval[u as usize] = Some(b.ins().load(types::I32, e.fl, p, 0));
             }
@@ -962,7 +1020,7 @@ mod emit {
                 e.drop_n(b, 1);
                 e.push(b, l2, h2);
                 if desc { std::mem::swap(&mut lo, &mut hi); }
-                if dual { memval = [Some(lo), Some(hi)]; } else { memval[units[0] as usize] = Some(lo); }
+                if pair { memval = [Some(lo), Some(hi)]; } else { memval[mem_units[0] as usize] = Some(lo); }
             }
             let nv = if (dw >> 18) & 1 != 0 {
                 match (dw >> 14) & 3 { 1 => Some(b.ins().iadd_imm(bv, size as i64)), 3 => Some(b.ins().iadd_imm(bv, -(size as i64))), _ => None }
@@ -983,6 +1041,7 @@ mod emit {
                 continue;
             }
             let r = match t.major {
+                0 | 1 if t.halved => half_sum(b, t.major, x, y),
                 0 | 1 => {
                     let r = alu(b, t.major, x, y);
                     let x6 = b.ins().sextend(types::I64, x);
@@ -995,28 +1054,28 @@ mod emit {
                 }
                 2..=4 => alu(b, t.major, x, y),
                 5 => dshift(b, t.sh.0, t.sh.1, x, y),
-                _ => match t.bit { 0 => norm(b, x), 1 => abs(b, x), 2 => b.ins().ineg(x), _ => x },
+                _ => match t.bit { 0 => norm(b, x), 1 => abs(b, x), 2 => b.ins().ineg(x), 4 => b.ins().smin(x, y), 5 => b.ins().smax(x, y), _ => x },
             };
             if dacc { let v = b.ins().sextend(types::I64, r); e.acc_upd(b, u, o[0], dw, v); } else { e.opw(b, u, o[0], r); }
         }
         if t.daop_only { return; }
         if load {
-            for &u in units { if let Some(v) = memval[u as usize] { e.opw(b, u, o[3], v); } }
+            for &u in mem_units { if let Some(v) = memval[u as usize] { e.opw(b, u, o[3], v); } }
             return;
         }
         // Store forms transfer o3 after the ALU.
-        for (k, &u) in units.iter().enumerate() {
+        for (k, &u) in mem_units.iter().enumerate() {
             let v = e.opr(b, u, o[3]);
             if dspram {
                 let p = e.dram(b, u, (dw >> 19) & 31, true);
                 b.ins().store(e.fl, v, p, 0);
             } else {
                 let sl = if desc { 1 - k } else { k } as i64;
-                let a = b.ins().iadd_imm(base.unwrap(), 4 * sl);
+                let a = b.ins().iadd_imm(base.unwrap(), slot as i64 * sl);
                 // The range was checked above: this store cannot fail.
                 let z = i32c(b, 0);
                 let never = b.create_block();
-                e.store(b, a, 4, v, z, never);
+                e.store(b, a, slot, v, z, never);
                 let here = b.current_block().unwrap();
                 b.switch_to_block(never);
                 b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));

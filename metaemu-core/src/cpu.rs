@@ -2747,7 +2747,7 @@ impl MetaCpu {
             }
             let native = if tp.enc == Enc::Dtemplate {
                 match defs[(tp.opc & 0xf) as usize] {
-                    Some((dw, dtp)) if jit_dsp_ok() && !crate::env_flag!("METAEMU_JIT_NO_TMPL") => crate::jit::ext::template(w, tp, dw, dtp).map(|x| (0, Op::X(x))),
+                    Some((dw, dtp)) if jit_dsp_ok() && !crate::env_flag!("METAEMU_JIT_NO_TMPL") => crate::jit::ext::template(w, tp, dw, dtp, false).map(|x| (0, Op::X(x))),
                     _ => None,
                 }
             } else {

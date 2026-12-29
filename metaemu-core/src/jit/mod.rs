@@ -910,18 +910,20 @@ mod native {
                             let offv = src(&mut b, off);
                             let sum = b.ins().iadd(basev, offv);
                             let (addr, nb) = if ua { if pp { (basev, Some(sum)) } else { (sum, Some(sum)) } } else { (sum, None) };
+                            // A step by a register follows the TXMODE addressing mode.
+                            let step = |b: &mut FunctionBuilder, old: Value, new: Value| if env.fs2340 && matches!(off, Src::Reg(..)) { env.modwrap(b, base.0, old, new) } else { new };
                             let bail = b.create_block();
                             if get {
                                 // Interpreter order: base update, then destination(s).
                                 let (lo, hi) = env.load(&mut b, addr, size, bail);
-                                if let Some(nb) = nb { b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
+                                if let Some(nb) = nb { let nb = step(&mut b, basev, nb); b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
                                 b.ins().store(fl, lo, env.rb(reg.0, reg.1), reg_off(reg.0, reg.1));
                                 if size == 8 { b.ins().store(fl, hi, env.rb(pair_unit(reg.0), reg.1), reg_off(pair_unit(reg.0), reg.1)); }
                             } else {
                                 let lo = src(&mut b, Src::Reg(reg.0, reg.1));
                                 let hi = if size == 8 { src(&mut b, Src::Reg(pair_unit(reg.0), reg.1)) } else { b.ins().iconst(types::I32, 0) };
                                 env.store(&mut b, addr, size, lo, hi, bail);
-                                if let Some(nb) = nb { b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
+                                if let Some(nb) = nb { let nb = step(&mut b, basev, nb); b.ins().store(fl, nb, env.rb(base.0, base.1), reg_off(base.0, base.1)); }
                             }
                             let cont = b.create_block();
                             b.ins().jump(cont, &[]);

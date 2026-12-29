@@ -331,6 +331,8 @@ fn jit_fuzz_fs2340() {
             let r = c.active_regs();
             (r.pc, r.pcx, r.istat, r.waiting) = (CODE, CODE, g.below(2) == 0, false);
             r.ct[29] = 0;
+            // Bit-reversed steps and the 32-bit multiplication mode too.
+            if g.below(3) == 0 { r.ct[1] = g.n() & 0x7717; }
             // Timers: off, far, or about to expire.
             for n in [4, 13] { r.ct[n] = [0, (-100_000i32) as u32, (-(g.below(40) as i32)) as u32][g.below(3) as usize]; }
             // A hardware loop on some part of the code, or on all of it.
