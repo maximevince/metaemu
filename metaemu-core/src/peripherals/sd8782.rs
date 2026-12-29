@@ -51,7 +51,14 @@ struct RegMap {
     dn_ld_cmd: u8,
     ports: usize,
     chip_id: u16,
+    /// Capabilities reported by GET_HW_SPEC.
+    fw_cap: u32,
 }
+
+const FW_CAP_BGN: u32 = 0x0B03;
+/// The chip runs the WPA supplicant. The FS2340 driver (0xb2246a58) tests this
+/// bit before it hands over the passphrase, and drops the passphrase without it.
+const FW_CAP_SUPPLICANT: u32 = 1 << 21;
 
 /// 88W8782 (mwifiex `mwifiex_reg_sd87xx`).
 static SD87XX: RegMap = RegMap {
@@ -61,7 +68,7 @@ static SD87XX: RegMap = RegMap {
     card_status: 0x30, fw_status: 0x60, io_port: 0x78,
     functions: 0, // what the older boards were brought up with
     cmd_port: None, up_ld_cmd: UP_LD, dn_ld_cmd: DN_LD,
-    ports: 16, chip_id: 0x8782,
+    ports: 16, chip_id: 0x8782, fw_cap: FW_CAP_BGN,
 };
 
 /// 88W8977 (mwifiex `mwifiex_reg_sd8977`), used by the FS2340. The firmware's
@@ -73,7 +80,7 @@ static SD8977: RegMap = RegMap {
     card_status: 0x5C, fw_status: 0xE8, io_port: 0xE4,
     functions: 2, // WLAN and Bluetooth
     cmd_port: Some((0x8000, 0xC0)), up_ld_cmd: 1 << 6, dn_ld_cmd: 1 << 7,
-    ports: 32, chip_id: 0x8977,
+    ports: 32, chip_id: 0x8977, fw_cap: FW_CAP_BGN | FW_CAP_SUPPLICANT,
 };
 
 /// I/O port base published in 0x78..0x7A (CMD53 address of port 0).
@@ -733,7 +740,7 @@ impl Sd8782 {
         r.extend_from_slice(&1u16.to_le_bytes());      // number_of_antenna
         r.extend_from_slice(&0x0E0B_4B0Eu32.to_le_bytes()); // fw_release_number 14.75.11.14
         r.extend_from_slice(&[0u8; 12]);               // reserved_1..3
-        r.extend_from_slice(&0x0000_0B03u32.to_le_bytes()); // fw_cap_info: bg + n
+        r.extend_from_slice(&self.map.fw_cap.to_le_bytes()); // fw_cap_info
         r.extend_from_slice(&0x0042_0000u32.to_le_bytes()); // dot_11n_dev_cap
         r.push(0x11);                                  // dev_mcs_support 1x1
         r.extend_from_slice(&self.mp_end_port().to_le_bytes()); // mp_end_port
@@ -929,6 +936,7 @@ mod tests {
         assert_eq!((cmd, result), (0x8003, 0));
         assert_eq!(spec[2..4], [0x77, 0x89]);
         assert_eq!(spec[8..14], STA_MAC);
+        assert_ne!(u32::from_le_bytes(spec[34..38].try_into().unwrap()) & FW_CAP_SUPPLICANT, 0);
         assert_eq!(bitmap(&mut c), 0); // nothing on the data ports
     }
 
