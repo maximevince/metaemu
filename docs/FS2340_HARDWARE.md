@@ -29,7 +29,7 @@ of the controller at 0x04820000.
 | PLL and chip status | 0x02013158, 0x0201315c | - | modelled as far as the boot needs |
 | WLAN SDIO host | 0x02014800 | 88 | modelled (separate work: Wi-Fi, Bluetooth) |
 | Infrared receiver | 0x02015200 | 110 | stub, wrongly labelled as panel control |
-| Real-time clock | 0x02015100 | 109 | unmapped; seconds never advance |
+| Real-time clock | 0x02015100 | 109 | modelled |
 | Watchdog and soft reset | 0x02015000 | - | unmapped; a reboot request hangs |
 | Always-on GPIO 0-4 | 0x02015500 | 73 | unmapped |
 | I2C master | 0x02013200 | 93 | unmapped; every transfer fails |
@@ -79,8 +79,8 @@ Proven. Driver 80915f28, handler 8091616c, IRQ 45.
 | 0x5140 | oscillator set-up, 0x01388005 |
 
 `clockTask` (b208a360) polls the seconds every 250 ms and adds the difference
-to its own time. The register reads 0 today, so the clock of the radio stands
-still. The rest of the system timing uses the CPU timers and is not affected.
+to its own time. Without a model the seconds stay 0 and the clock of the radio
+stands still. The rest of the system timing uses the CPU timers.
 
 ### Infrared receiver
 
