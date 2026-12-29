@@ -436,6 +436,18 @@ fn rom_soft_float(slot: u32, a: [u32; 4]) -> Option<(u32, Option<u32>)> {
     }
 }
 
+/// Trigger number an interrupt entry or a blocking trigger read reports in
+/// TXDIVTIME.IRQENC: the highest pending one. HALT (bit 2) yields to any other trigger. Inferred from the
+/// FS2340 handler at 0x809060dc: it acks HALT, services IRQENC if another
+/// trigger is pending too, and returns to the SWITCH, which then traps again.
+/// HALT in IRQENC there would dispatch signal 0x12 to the unexpected handler.
+/// The older firmwares keep the plain highest bit, as this is untested there.
+fn entry_trigger(pending: u32, halt_yields: bool) -> u32 {
+    let others = pending & !4;
+    let pending = if halt_yields && others != 0 { others } else { pending };
+    31 - pending.leading_zeros()
+}
+
 #[cfg(test)]
 mod rom_soft_float_tests {
     use super::rom_soft_float as rf;
@@ -538,6 +550,37 @@ mod fs2340_cpu_tests {
         // With no kick left the read blocks and retries the same PC.
         assert!(matches!(cpu.exec(read, 0x1000, tp).unwrap(), Flow::Jump(0x1000)));
         assert!(cpu.threads[0].regs.waiting);
+    }
+
+    #[test]
+    fn fs2340_interrupt_entry_reports_a_kick_before_halt() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        let irqenc = |cpu: &MetaCpu| cpu.threads[0].regs.ct[28] >> 24 & 0xf;
+        // A SWITCH trap and an enabled kick arrive together: the kick is served.
+        cpu.wr(U_TR, 3, 2).unwrap();
+        assert!(cpu.kick_write(0x0480_0808, 1));
+        cpu.threads[0].regs.tr[2] |= 4;
+        cpu.check_triggers();
+        assert!(cpu.threads[0].regs.istat);
+        assert_eq!(irqenc(&cpu), 1);
+        // The same holds for a kick that arrives after the entry: the handler's
+        // MOV D0.4,TXSTATI selects it.
+        cpu.threads[0].regs.ct[28] = 2 << 24;
+        let read = 0xa301_1c20 | 2 << 19;
+        let tp = crate::isa::lookup(read).unwrap();
+        cpu.exec(read, 0x1000, tp).unwrap();
+        assert_eq!(cpu.rd(U_D0, 4), Some(0x0001_0006));
+        assert_eq!(irqenc(&cpu), 1);
+        // With the kick masked only HALT remains.
+        cpu.threads[0].regs.istat = false;
+        cpu.wr(U_TR, 3, 0).unwrap();
+        cpu.check_triggers();
+        assert_eq!(irqenc(&cpu), 2);
+        assert_eq!(entry_trigger(0x204, true), 9);
+        assert_eq!(entry_trigger(6, false), 2);
     }
 
     #[test]
@@ -3244,7 +3287,7 @@ impl MetaCpu {
         r.istat = true;
         std::mem::swap(&mut r.pc, &mut r.pcx);
         if env_on!("METAEMU_ISR_BANK_D15") { self.threads[me].isr_saved_d1_5 = Some(r.d1[5]); }
-        let bit = 31 - effective_pend.leading_zeros();
+        let bit = entry_trigger(effective_pend, self.memory.fs2340);
         r.ct[28] = (r.ct[28] & !0x0F00_0000) | (bit & 0xF) << 24;
         if env_on!("METAEMU_TRACE_TRIG") {
             eprintln!("TRIG T{} bit={} -> ISR pcx={:08x} (pend={:04x} mask={:04x} ext_pend={}) insn={}",
@@ -3790,6 +3833,7 @@ impl MetaCpu {
                         self.idle_skip();
                         return Ok(Flow::Jump(pc));
                     }
+                    let halt_yields = self.memory.fs2340;
                     let r = self.active_regs();
                     r.waiting = false;
                     // The TBI wait path (0x80022808: MOV D0Ar4,TXSTATI ; MOV D1Ar3,
@@ -3797,7 +3841,7 @@ impl MetaCpu {
                     // with LSL TXSTATI,#1,IRQENC. IRQENC must therefore describe the
                     // trigger returned by this read, not the last interrupt entry,
                     // otherwise a stale value acks the wrong bit forever.
-                    let bit = 31 - (pend & 0xFFFF).leading_zeros();
+                    let bit = entry_trigger(pend & 0xFFFF, halt_yields);
                     r.ct[28] = (r.ct[28] & !0x0F00_0000) | (bit & 0xF) << 24;
                 }
                 let Some(v) = self.rd(su, sn) else { bail!("MOV from unit {}", su) };

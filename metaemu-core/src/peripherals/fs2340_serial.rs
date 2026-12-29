@@ -39,6 +39,8 @@ pub(crate) struct Fs2340Serial {
     tx: Vec<u8>,
     flash: Vec<u8>,
     supplied: Range<usize>,
+    /// Erase and program operations so far.
+    pub(crate) flash_writes: u64,
     write_enabled: bool,
     program_address: Option<usize>,
     flash_read: FlashRead,
@@ -68,6 +70,7 @@ impl Fs2340Serial {
             tx: Vec::new(),
             flash: contents,
             supplied,
+            flash_writes: 0,
             write_enabled: false,
             program_address: None,
             flash_read: FlashRead::OpenBus,
@@ -75,6 +78,23 @@ impl Fs2340Serial {
             panel: None,
             panel_gpio: None,
         }
+    }
+
+    pub(crate) fn flash(&self) -> &[u8] {
+        &self.flash
+    }
+
+    /// Replace the whole contents. Returns whether the range supplied at the
+    /// start (the firmware update) stayed the same.
+    pub(crate) fn replace_flash(&mut self, bytes: &[u8]) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            bytes.len() == ADDRESS_SPACE,
+            "a flash state file must hold {ADDRESS_SPACE} bytes, not {}",
+            bytes.len()
+        );
+        let same = self.flash[self.supplied.clone()] == bytes[self.supplied.clone()];
+        self.flash.copy_from_slice(bytes);
+        Ok(same)
     }
 
     pub(crate) fn attach_panel(&mut self, gpio: Arc<AtomicU16>) {
@@ -140,6 +160,7 @@ impl Fs2340Serial {
                     0x20 if self.write_enabled => {
                         let sector = address & !(SECTOR_SIZE - 1);
                         self.flash[sector..sector + SECTOR_SIZE].fill(0xff);
+                        self.flash_writes += 1;
                         self.write_enabled = false;
                     }
                     _ => {}
@@ -167,6 +188,7 @@ impl Fs2340Serial {
             for (offset, &value) in data.iter().enumerate() {
                 self.flash[page | ((address + offset) & (PAGE_SIZE - 1))] &= value;
             }
+            self.flash_writes += 1;
             self.write_enabled = false;
         }
     }
@@ -285,5 +307,27 @@ mod tests {
         send(&mut serial, &[0x20, 0x3d, 0, 0]);
         send(&mut serial, &[0x03, 0x3d, 0, 0]);
         assert_eq!(serial.read32(rx).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn flash_can_be_replaced_and_writes_are_counted() {
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let firmware = FlashWindow { base: 0x1000, bytes: vec![1, 2] };
+        let mut serial = Fs2340Serial::new(0x0201_6500, 92, irq, Some(firmware));
+        let mut state = serial.flash().to_vec();
+        state[0x3d0000] = 0x12;
+        assert!(serial.replace_flash(&state).unwrap());
+        assert_eq!(serial.flash()[0x3d0000], 0x12);
+        state[0x1000] = 0;
+        assert!(!serial.replace_flash(&state).unwrap());
+        assert!(serial.replace_flash(&state[1..]).is_err());
+
+        assert_eq!(serial.flash_writes, 0);
+        // Without the write enable command nothing is erased.
+        serial.flash_command(&[0x20, 0x3d, 0, 0]);
+        assert_eq!(serial.flash_writes, 0);
+        serial.flash_command(&[0x06]);
+        serial.flash_command(&[0x20, 0x3d, 0, 0]);
+        assert_eq!((serial.flash_writes, serial.flash()[0x3d0000]), (1, 0xff));
     }
 }

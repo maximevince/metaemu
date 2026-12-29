@@ -15,6 +15,7 @@ pub mod config;
 pub mod cpu;
 pub mod flash;
 pub mod fs2340;
+pub mod fs2340_flash;
 pub mod gdb;
 pub mod ghidra_export;
 pub mod hw;
