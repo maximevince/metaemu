@@ -10,6 +10,9 @@ pub struct SystemIrqController {
     /// Pending external triggers: IRQ n is bit n (128 sources).
     pending: u128,
     broadcast_triggers: bool,
+    /// The controller has no mask register: a line is enabled while its
+    /// vector routes it to a trigger, whatever its level/edge setting.
+    enable_by_vector: bool,
     /// Level source state, indexed by IRQ number.
     level: u128,
     level_sense: u128,
@@ -39,7 +42,7 @@ impl SystemIrqController {
     }
 
     pub(crate) fn new_fs2340() -> Self {
-        Self { broadcast_triggers: true, ..Self::new() }
+        Self { broadcast_triggers: true, enable_by_vector: true, ..Self::new() }
     }
 
     /// Get the shared audio output bus (if set)
@@ -67,6 +70,8 @@ impl SystemIrqController {
     /// Pulse an IRQ line: deassert then assert, so edge-sensitive sources
     /// re-latch their pending bit even if the line was left asserted.
     pub fn pulse(&mut self, irq: u32) { self.set_level(irq, false); self.set_level(irq, true); }
+    /// The device line of `irq` is asserted.
+    pub fn is_asserted(&self, irq: u32) -> bool { irq < 128 && self.level & (1u128 << irq) != 0 }
     pub fn is_enabled(&self, irq: u32) -> bool { irq < 128 && self.enabled & (1u128 << irq) != 0 }
     pub fn set_level(&mut self, irq: u32, active: bool) {
         if irq >= 128 { return; }
@@ -183,7 +188,9 @@ impl Peripheral for SystemIrqController {
             0x0482_0030..=0x0482_0048 => {
                 let bank = ((addr - 0x0482_0030) / 8) as usize;
                 self.level_sense = (self.level_sense & !(0xFFFFFFFFu128 << (bank * 32))) | ((val as u128) << (bank * 32));
-                self.enabled = (self.enabled & !(0xFFFFFFFFu128 << (bank * 32))) | ((val as u128) << (bank * 32));
+                if !self.enable_by_vector {
+                    self.enabled = (self.enabled & !(0xFFFFFFFFu128 << (bank * 32))) | ((val as u128) << (bank * 32));
+                }
                 if sysirq_trace() { eprintln!("[SYSIRQ] bank{} lvl/en <- {:#010x} (en {:#034x})", bank, val, self.enabled); }
             }
             0x0482_0050..=0x0482_0068 => {
@@ -194,6 +201,9 @@ impl Peripheral for SystemIrqController {
             a if Self::vec_irq(a).is_some() => {
                 let irq = Self::vec_irq(a).unwrap();
                 self.vector[irq] = val;
+                if self.enable_by_vector {
+                    self.enabled = self.enabled & !(1u128 << irq) | u128::from(val & 0xF != 0) << irq;
+                }
                 if sysirq_trace() { eprintln!("[SYSIRQ] IRQ {} routed to trig {} (thr {})", irq, val & 0xF, (val & 0xF).wrapping_sub(4)); }
                 debug!("IRQ {} routed to trigger {} (thread {})", irq, val & 0xF, (val & 0xF).wrapping_sub(4));
             }
@@ -214,4 +224,26 @@ impl Peripheral for SystemIrqController {
 fn sysirq_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| crate::env_flag!("METAEMU_TRACE_SYSIRQ"))
+}
+
+#[cfg(test)]
+mod fs2340_tests {
+    use super::*;
+
+    #[test]
+    fn fs2340_routed_edge_line_is_enabled_without_a_mask() {
+        let mut irq = SystemIrqController::new_fs2340();
+        // The firmware writes the level mask without bit 31, then the vector.
+        irq.write32(0x0482_0040, 0x1500_0000).unwrap();
+        assert!(!irq.is_enabled(95) && !irq.is_enabled(92));
+        irq.write32(0x0482_27f8, 9).unwrap();
+        assert!(irq.is_enabled(95) && !irq.is_enabled(92));
+        irq.set_level(95, true);
+        irq.set_level(95, false);
+        assert_eq!(irq.read32(0x0482_0020).unwrap(), 1 << 31);
+        irq.write32(0x0482_0020, 1 << 31).unwrap();
+        assert_eq!(irq.read32(0x0482_0020).unwrap(), 0);
+        irq.write32(0x0482_27f8, 0).unwrap();
+        assert!(!irq.is_enabled(95));
+    }
 }

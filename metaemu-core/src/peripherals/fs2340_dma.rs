@@ -159,6 +159,7 @@ mod tests {
             .unwrap()
             .write32(0x0482_0048, 1 << (119 - 96))
             .unwrap();
+        irq.lock().unwrap().write32(0x0482_37b8, 9).unwrap();
         let flash_base = 0x0201_6500;
         let flash = Arc::new(Mutex::new(Fs2340Serial::new(
             flash_base,
