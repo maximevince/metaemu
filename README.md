@@ -1,6 +1,13 @@
-# MetaEmulator — META CPU Emulator for Frontier Silicon FS2026
+# MetaEmulator — META CPU Emulator for Frontier Silicon FS2026 and FS2340
 
-Cross-platform emulator for the **Imagination META** (metag) CPU, targeting **Frontier Silicon FS2026-0500** (Chorus 3 / Venice 6.5).
+Cross-platform emulator for the **Imagination META** (metag) CPU in internet radios, targeting two **Frontier Silicon** modules:
+
+- **FS2026-0500** (Chorus 3 / Venice 6.5)
+- **FS2340** (Venice X), with the firmware of the Kenwood CR-ST100S: see [FS2340](#fs2340-venice-x)
+
+![The FS2340 firmware playing the internet radio station VRT Radio 1 in the emulator](docs/images/fs2340-internet-radio.png)
+
+*The original FS2340 firmware playing a live internet radio station. The firmware draws the display and decodes the sound.*
 
 All Markdown documentation and source-code comments in this repository must be written in English.
 
@@ -11,11 +18,14 @@ All Markdown documentation and source-code comments in this repository must be w
 - **Experimental boot**: executes the 0037 core from an AT45DB dump; stage-3 loading is implemented in Rust (HLE), not yet as emulated META bootloader code
 - **SDL3 GUI**: 128x64 OLED, simulated input, debug overlay (registers, disassembly, memory, peripherals)
 - **Skin map editor** (`metaemu-skinmap`; also built into the UI, see Key setup): draw display/button surfaces on a product photo and save `<nnnn>.json`
-- **Headless CLI**: automated tests, single-step, breakpoints, register dumps
+- **Headless CLI**: automated tests, single-step, breakpoints, register dumps, optional real-time speed (`--realtime`)
+- **Native code**: a JIT for both modules ([docs/JIT.md](docs/JIT.md))
+- **Debugging**: GDB remote stub ([docs/GDB.md](docs/GDB.md)) and a Ghidra processor module ([ghidra/README.md](ghidra/README.md))
+- **Networking**: the emulated radio reaches the internet through a user-mode NAT, no administrator rights needed
 - **Cross-platform**: Linux and Windows (x86_64-pc-windows-gnu)
 
 
-This emulator can boot flash dumps for 0037 and 0286
+This emulator can boot FS2026 flash dumps for 0037 and 0286, and the FS2340 application firmware V4.5.13 (product 0082)
 
 https://www.eevblog.com/forum/repair/roberts-istream2-internat-radio-faults/ 
 https://remont-aud.net/dump/audio/technisat_digitradio_580_shassi_main_board_frontier_silicon/73-1-0-167008
@@ -47,6 +57,9 @@ cargo run --release --bin metaemu-cli -- run-flash --flash "../dump/Roberts istr
 # RAM image mode
 cargo run --release --bin metaemu-cli -- run0037 --map ../unpack/ram_0037/map.json --max-instr 1000 --dump-regs
 
+# FS2340 application firmware (see "FS2340" below)
+cargo run --release --bin metaemu-cli -- run-fs2340 --extracted <modules> --update-image <file.isu.bin>
+
 # Homebrew ELF (loader is currently a stub)
 cargo run --release --bin metaemu-cli -- runelf --elf firmware.elf --max-instr 10000
 ```
@@ -65,10 +78,62 @@ metaemu-ui.exe ../unpack/ram_0037/map.json 4
 metaemu-ui.exe "../dump/flash.bin" 4
 ```
 
+`metaemu-cli` runs as fast as the host allows. `--realtime` holds any run command
+to the speed of the real radio. The GUI always does that.
+
 Skin selection (flash mode): the skin is auto-detected from the firmware name
 stored at flash offset `0x10800` (e.g. `ir-mmi-FS2026-0500-0037_V2.10.13...bin`
 -> `skin/0037.json`). If no matching skin exists the plain UI is used.
 `--skin <nnnn>` forces a skin, `--no-skin` disables it.
+
+## FS2340 (Venice X)
+
+The FS2340 application firmware V4.5.13 (`ir-mmi-FS2340-0000-0082`) boots to its
+menus and can be used with the drawn front panel. The bootloader is not emulated:
+the application modules are loaded directly.
+
+| Function | Status |
+|---|---|
+| Menus, front panel, saved settings | works |
+| Wi-Fi and internet access | works |
+| Internet radio | works; on some stations the sound has short gaps for the first half minute |
+| Podcasts | works |
+| MP3 files from a USB stick (a host folder) | works |
+| DAB | the scan completes but finds nothing, reception is not emulated yet |
+| FM | opens its screen, no reception |
+| Spotify Connect | not tested |
+| Bluetooth | simulated controller and phone only, the host's adapter is not used |
+| Infrared remote, restart after a reboot request | not emulated |
+
+Two inputs are needed, neither is part of this repository:
+
+- the update file `ir-mmi-FS2340-0000-0082_V4.5.13.707296-1A37.isu.bin`
+- its unpacked modules, a folder with `manifest.json` and `decoded/`, made by
+  `extract_fs2340_modules.py` (not published yet)
+
+```bash
+# With the front panel, sound, and Wi-Fi
+metaemu-ui --fs2340 <modules> --update-image <file.isu.bin> --flash-state settings.bin --wifi
+
+# With a USB stick made from a folder (read-only)
+METAEMU_USB_DIR=<folder> metaemu-ui --fs2340 <modules> --update-image <file.isu.bin> --flash-state settings.bin
+
+# Without a window, at the speed of the real radio, sound and pictures to files
+metaemu-cli --realtime run-fs2340 --extracted <modules> --update-image <file.isu.bin> \
+  --flash-state settings.bin --wifi --audio-wav out.wav --panel-dir pictures
+```
+
+- `--flash-state` keeps the settings between runs. The first start goes through
+  the setup wizard; choose the open network `metaemu` there. Delete the file for a
+  factory reset.
+- With `--wifi` the radio contacts the manufacturer's real servers, with an
+  invented MAC address.
+- Wait until Wi-Fi is connected before opening Internet radio, about 20 seconds
+  after the start.
+- Use `--realtime` for live streams on the command line. Without it the emulator
+  runs ahead of the station and playback stops to buffer again.
+
+Hardware registers and what is modelled: [docs/FS2340_HARDWARE.md](docs/FS2340_HARDWARE.md).
 
 ## GUI controls
 
@@ -135,8 +200,10 @@ metaemu/
 │       ├── flash.rs       # AT45DB flash and boot-chain parser
 │       └── loader.rs      # RAM-image, ELF and flash-boot loaders
 ├── metaemu-cli/           # Headless CLI
+├── metaemu-netbridge/     # User-mode network for Ethernet and Wi-Fi
 ├── metaemu-skinmap/       # Skin map editor (PNG -> <nnnn>.json)
 ├── metaemu-ui/            # SDL3 GUI
+├── ghidra/                # Ghidra processor module, scripts and FS2340 annotations
 └── xtask/                 # Build automation (decoder generation)
 ```
 
@@ -286,7 +353,9 @@ point of view, per the USB DFU specification:
 
 ## Status and limitations
 
-The experimental boot reaches MEOS and waits for external interrupts. A complete boot or serial output has not been verified. `runelf` is still a stub.
+FS2340: see the table under [FS2340](#fs2340-venice-x).
+
+FS2026: the experimental boot reaches MEOS and waits for external interrupts. A complete boot or serial output has not been verified. `runelf` is still a stub.
 See `EMULATOR_STATUS.md` for the current status.
 
 ## TODO
