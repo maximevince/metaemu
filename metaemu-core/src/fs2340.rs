@@ -10,9 +10,10 @@ use crate::cpu::MetaCpu;
 use crate::hw::keytable::{self, KeyTable};
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
+use crate::peripherals::fs2340_audio::{Fs2340AudioDma, Fs2340AudioPort, Fs2340AudioRegs};
 use crate::peripherals::{
     fs2340_adc::{Fs2340Adc, Fs2340AdcTrigger}, dw_mmc::DwMmc, fs2340_gpio::{Fs2340Gpio, Fs2340KnobGpio, KNOB_PINS}, sd8782::Sd8782, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
-    fs2340_audio::{Fs2340AudioDma, Fs2340AudioPort, Fs2340AudioRegs}, fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
+    fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
