@@ -66,6 +66,15 @@ Proven: 809159d8 writes 1 to 0x02015000 and then loops; this is the reboot.
 0x02015024-0x0201503c are read and written as registers that survive a reset
 (boot reason, 80915a18 and 80915b08).
 
+The boot status is word 7 of the block at 0x02015020, 0x0201503c. Code that
+reboots ORs a mask into it first. Bit 0x10 is the recovery (DFU) request:
+b2007cf4 sets it and resets. According to `ghidra/annotations/dfu-recovery.tsv`
+(branch `fs2340`) nothing in this image calls that function, and the reachable
+reboots use the masks 0x0f, 0x40 (factory reset) and 0x20 (update).
+
+Not modelled. A model has to keep this block and the flash over the reset, and
+load the firmware again as the boot loader does.
+
 ### Real-time clock
 
 Proven. Driver 80915f28, handler 8091616c, IRQ 45.
