@@ -104,7 +104,8 @@ impl MemRegion {
 /// Main memory controller with mapped regions and MMIO
 pub struct Memory {
     pub regions: BTreeMap<u32, MemRegion>, // base -> region
-    /// FS2340 (Venice X) mode: 0xb0xxxxxx-0xbfffffff aliases 0x30xxxxxx-0x3fffffff.
+    /// FS2340 (Venice X) mode: 0xb0xxxxxx-0xbfffffff aliases 0x30xxxxxx-0x3fffffff,
+    /// and GRAM_WINDOW aliases GRAM_BASE.
     pub fs2340: bool,
     /// Fast path for RAM: direct slice access
     ram_regions: Vec<(u32, u32, Vec<u8>)>, // (base, size, data)
@@ -134,6 +135,8 @@ pub struct Memory {
     pub now_us: u64,
     /// When the FS2340 audio DMA next needs service (idle skip).
     pub(crate) next_audio_us: Option<u64>,
+    /// Time of the next event of the FS2340 broadcast receiver (idle skip).
+    pub(crate) next_radio_us: Option<u64>,
     /// Audio-out MDC lists whose completion is deferred to (due_us, ch, irq).
     deferred_lists: Vec<(u64, Arc<Mutex<dyn Peripheral>>, u8, bool, bool)>,
     /// METAEMU_DMA_PACE=live: audio-out descriptors in flight, one per
@@ -169,6 +172,7 @@ impl Clone for Memory {
             master_candidates: self.master_candidates.clone(),
             now_us: self.now_us,
             next_audio_us: None,
+            next_radio_us: None,
             deferred_lists: self.deferred_lists.clone(),
             live_desc: self.live_desc.clone(),
         }
@@ -183,6 +187,51 @@ pub(crate) const DDR_ALIAS_BASE: u32 = 0x4000_0000;
 pub(crate) const DDR_ALIAS_SIZE: u32 = 0x0200_0000;
 pub(crate) const DDR_BASE: u32 = 0xB000_0000;
 
+/// FS2340 shared radio memory (GRAM). The loader fills it at 0x3700_0000 and
+/// the overlays run in this second window (address arithmetic: 8090f2a8).
+pub(crate) const GRAM_BASE: u32 = 0x3700_0000;
+pub(crate) const GRAM_WINDOW: u32 = 0xE288_0000;
+pub(crate) const GRAM_SIZE: u32 = 0x0008_0000;
+
+/// The radio memory holds 24-bit items. Three more windows show item `n` (bytes
+/// 3n..3n+3) as the 32-bit word at 4n, in a different format each. From the
+/// copy routines b19557d0-b19567xx, which mask what they pass on:
+/// 0x34: bits 31:8 of the word; 0x35: bits 23:0, sign extended on reads
+/// (assumed); 0x36: two 12-bit halves, bits 31:20 and 15:4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GramView { High, Low, Pair }
+
+impl GramView {
+    /// The view and the GRAM offset of the item behind `addr`.
+    #[inline]
+    fn at(addr: u32) -> Option<(Self, u32)> {
+        let view = match addr >> 24 {
+            0x34 => Self::High,
+            0x35 => Self::Low,
+            0x36 => Self::Pair,
+            _ => return None,
+        };
+        let offset = ((addr & 0x00FF_FFFF) >> 2) * 3;
+        (offset + 3 <= GRAM_SIZE).then_some((view, offset))
+    }
+
+    fn unpack(self, item: u32) -> u32 {
+        match self {
+            Self::High => item << 8,
+            Self::Low => ((item << 8) as i32 >> 8) as u32,
+            Self::Pair => (item & 0xFFF000) << 8 | (item & 0xFFF) << 4,
+        }
+    }
+
+    fn pack(self, word: u32) -> u32 {
+        match self {
+            Self::High => word >> 8,
+            Self::Low => word & 0xFF_FFFF,
+            Self::Pair => (word >> 20) << 12 | (word >> 4) & 0xFFF,
+        }
+    }
+}
+
 #[inline(always)]
 fn xl(addr: u32) -> u32 {
     if addr.wrapping_sub(DDR_ALIAS_BASE) < DDR_ALIAS_SIZE { addr - DDR_ALIAS_BASE + DDR_BASE } else { addr }
@@ -194,6 +243,9 @@ impl Memory {
         if self.fs2340 {
             if (0xb000_0000..0xc000_0000).contains(&addr) {
                 return addr & 0x7fff_ffff;
+            }
+            if addr.wrapping_sub(GRAM_WINDOW) < GRAM_SIZE {
+                return addr - GRAM_WINDOW + GRAM_BASE;
             }
             return addr;
         }
@@ -239,6 +291,7 @@ impl Memory {
             master_candidates: Vec::new(),
             now_us: 0,
             next_audio_us: None,
+            next_radio_us: None,
             deferred_lists: Vec::new(),
             live_desc: Vec::new(),
         }
@@ -261,7 +314,7 @@ impl Memory {
 
     /// Microseconds until the earliest deferred DMA completion (idle skip).
     pub fn next_deferred_dma_us(&self) -> Option<u64> {
-        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0)).chain(self.next_audio_us)
+        self.deferred_lists.iter().map(|d| d.0).chain(self.live_desc.iter().map(|d| d.0)).chain(self.next_audio_us).chain(self.next_radio_us)
             .map(|d| d.saturating_sub(self.now_us).max(1)).min()
     }
 
@@ -535,6 +588,13 @@ impl Memory {
             }
         }
 
+        if self.fs2340 {
+            if let Some((view, offset)) = GramView::at(addr) {
+                let b = self.get_slice(GRAM_BASE + offset, 3)?;
+                return Ok(view.unpack(u32::from_le_bytes([b[0], b[1], b[2], 0])));
+            }
+        }
+
         // Check all regions (including MMIO)
         if let Some((_, region)) = self.regions.range(..=addr).next_back() {
             if region.contains(addr) {
@@ -610,6 +670,14 @@ impl Memory {
                     data[off..off+4].copy_from_slice(&bytes);
                     return Ok(());
                 }
+            }
+        }
+
+        if self.fs2340 {
+            if let Some((view, offset)) = GramView::at(addr) {
+                let item = view.pack(val).to_le_bytes();
+                self.get_slice_mut(GRAM_BASE + offset, 3)?.copy_from_slice(&item[..3]);
+                return Ok(());
             }
         }
 
@@ -1079,5 +1147,29 @@ mod led_watch_tests {
         }
         let w = m.led_watches[i];
         assert_eq!((w.writes, w.toggles, w.level), (6, 6, false));
+    }
+}
+
+#[cfg(test)]
+mod gram_tests {
+    use super::*;
+
+    #[test]
+    fn views_share_the_radio_memory() {
+        let mut m = Memory::new();
+        m.fs2340 = true;
+        m.add_region(MemRegion::ram(GRAM_BASE, GRAM_SIZE, "gram".into()));
+        m.write32(GRAM_WINDOW + 0x18798, 0x1234_5678).unwrap();
+        assert_eq!(m.read32(0xB701_8798).unwrap(), 0x1234_5678);
+
+        // Item 5 is stored at byte 15.
+        m.write32(0xB500_0014, 0xFF89_ABCD).unwrap();
+        assert_eq!(m.read32(0xB700_000F).unwrap() & 0xFF_FFFF, 0x89_ABCD);
+        assert_eq!(m.read32(0x3500_0014).unwrap(), 0xFF89_ABCD);
+        assert_eq!(m.read32(0xB400_0014).unwrap(), 0x89AB_CD00);
+        assert_eq!(m.read32(0xB600_0014).unwrap(), 0x89A0_BCD0);
+        m.write32(0xB600_0014, 0x123F_456F).unwrap();
+        assert_eq!(m.read32(0xB500_0014).unwrap(), 0x12_3456);
+        assert!(m.read32(0xB50A_AAA8).is_err());
     }
 }

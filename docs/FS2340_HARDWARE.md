@@ -35,7 +35,12 @@ of the controller at 0x04820000.
 | I2C master and amplifier | 0x02013200 | 93 | modelled; the amplifier settings have no effect on sound |
 | USB OTG controller, host mode | 0x02020000 | 96 | modelled, with a USB stick made from a folder |
 | Audio ports and DMA | 0x02013800, 0x02013a00, 0x02013e00, 0x02014000 | - | separate work |
-| DAB/FM front end | 0x02017000, 0x02055600, 0x0207f000, 0x02006000 | - | unmapped |
+| Radio memory (GRAM) | 0x37000000, 0xe2880000 | - | modelled, with its item formats |
+| DAB/FM tuner | 0x02017000-0x0201733c | - | registers only; the channel can be read from them |
+| DAB/FM signal conditioning processor (SCP) | 0x02041000 | 9 (raw) | gain control interrupt only |
+| DAB/FM modulation coprocessor (MCP) | 0x02001000 | 8 (raw) | DAB commands answered as if there were no signal |
+| DAB sample pipelines | 0x02006000, 0x02054200-0x02055a08, 0x0207f000 | 36 (raw) | unmapped |
+| DAB error corrector (Viterbi) | 0x02048000 | pipeline 4 | unmapped |
 | Chip identity words | 0x02013160-0x0201316c | - | unmapped, reads 0 |
 | Clock, pin and DDR set-up | several, see below | - | unmapped, writes only |
 
@@ -169,15 +174,154 @@ driver adapts to them. Isochronous and split transfers are not modelled.
 
 ## DAB and FM
 
-There is no external tuner. The receiver is on the chip, driven by thread 0:
-set-up and gain control at 0x02017000-0x0201733c (b1947348, b1948620-b194bc28),
-sample transfer at 0x02055600-0x02055a08 and 0x0207f000 (b19521d8), and a
-second block at 0x02006000 (b19535fc). OFDM demodulation, Viterbi and Fire
-code checks run in software (`dabphyTask`, b194d4c8, "Fire code failed").
+There is no external tuner. The receiver is on the chip and thread 0 drives it.
+Three programmable or fixed blocks share the radio memory with the CPU:
 
-A model has to supply baseband samples of a real or synthetic DAB ensemble at
-the rate and format that this block delivers, and thread 0 has to demodulate
-them. `dabfm.rs` answers commands of a separate tuner module and does not help.
+    antenna -> tuner -> SCP -> radio memory <-> MCP -> soft bits -> error corrector -> bytes -> CPU
+               PLL      mixer, filter,        OFDM demodulation     Viterbi, energy
+               gain     resampler, AGC        (loaded code)         dispersal
+
+Code: resident SCP, MCP and tuner drivers at b1947000-b1959700, the DAB physical
+layer in overlay 5 ("DAB PHY V3.1.2"). Names: `ghidra/annotations/dab.tsv`.
+Register values below were read from the running firmware, tuned to channel 5A.
+
+**What the model does.** `fs2340_radio.rs` answers the MCP commands of the DAB
+code as if the antenna received nothing. The full scan visits channels 5A to
+13F, reports "Keine Station gefunden" after about 83 s of emulated time and
+opens the DAB menu. FM opens its screen at 87.50 MHz. There is no sample path.
+
+### Radio memory
+
+512 KiB (assumed) at 0x37000000, seen again at 0xe2880000, from where the
+overlays run. It holds 24-bit items; item n is at byte 3n. Three windows show
+item n as the word at 4n: 0x34000000 has it in bits 31:8, 0x35000000 in bits
+23:0, 0x36000000 as two 12-bit halves in bits 31:20 and 15:4. As everywhere,
+bit 31 of the address selects the cached or uncached alias.
+
+### Tuner
+
+Programmed by b1949848(frequency in Hz) from a queue (b194aec0). The front end
+mixes to an intermediate frequency of 1.75 MHz with the oscillator below the
+channel, and the SCP mixer brings the channel to 0 Hz:
+
+    VCO     = 38.4 MHz / (R + 1) * (128 + N + F / 2^18)
+              R = 0x02017304 bits 29:28, N = bits 6:0, F = bits 25:8
+    LO      = VCO / D             D = 0x02017324 bits 10:0
+    clock   = VCO / 320           sample clock of the SCP, about 9.74 MHz
+    mixer   = clock * P / 2^26    P = (0x02041100 >> 29) << 23, plus
+                                  0x02041104 >> 8 as a signed 24-bit number
+    channel = LO + mixer
+
+For 5A: VCO 3117.204 MHz, D 18, LO 173.178 MHz, mixer 1.750 MHz, channel
+174.928028 MHz. The formula gave the requested frequency within 170 Hz for each
+of the first 37 channels of a scan. 0x02017334 bits 30:29 = 0 means the VCO is
+calibrated, 0x0201733c is the state of the analogue gain control. A plain
+register store satisfies both.
+
+### Signal conditioning processor
+
+Values are in bits 31:8 of each register.
+
+| Register | Use |
+|---|---|
+| +0x08, 0c, 10 | interrupt status, enable, clear |
+| +0x50, 54, 58 | power measurement: control and window, input, output |
+| +0x60-0x6c | IQ balance |
+| +0x74, 78, 7c | digital gain |
+| +0xc0, c4, c8 | level thresholds, window length minus one (from bit 14) |
+| +0xd0, d4, d8, dc | overflow count and level of the last window, I and Q |
+| +0x100, 104 | mixer frequency |
+| +0x120, 124 | resampling ratio: 0xcaf165 / 2^24 = clock / (6 * 2.048 MHz) |
+| +0x128-0x140 | filter coefficients |
+| +0x1a0, a4, a8 | symbol length, symbols per frame, null symbol length |
+
+The output rate is 2.048 MHz: the ratio above gives it, and the symbol length
+written for mode I is 2552. Interrupt bits, before the shift by 8: 0x800000 end
+of a gain control window (0.5 ms at first; 200 of them start the search),
+0x400000 symbol timer, 0x80000 end of a power measurement.
+
+The samples go to the radio memory through pipeline 0 (`scpPipeline0`), into two
+alternating buffers at MCP items 0 and 0x800. The counters at 0x0207f840 (buffer
+address), 0x0207f844 (samples to keep) and 0x0207f84c (samples to skip) are set
+by b703f324: in reception 2048 to keep and 504 to skip, which is one symbol
+without its guard interval, and the null symbol length minus 2048 at the start of a
+frame. One sample per item, I and Q in the two 12-bit halves, is inferred from
+the item formats; which half is I was not determined.
+
+### Modulation coprocessor
+
++0x04 control (0x80000000 reset, 0x40000000 run), +0x10, 14, 18 interrupt
+enable, status, clear, +0x200 code address (bit 31 = ready), +0x218 code, three
+words per instruction, +0x220 program counter. The DAB code has 1568
+instructions. The instruction set is not documented. Data item a below 0x18000
+is item a + (0x0204e824 >> 8) of the radio memory (0x408 for DAB), from 0x18000
+on a - 0x18000 + (0x0204e828 >> 8) (0x4808).
+
+A command is a code address written to item 0x18020. Events come back in a ring
+of 16: codes at 0x19004, values at 0x19014, write index 0x19024, read index
+0x19025, with interrupt bit 29.
+
+| Command | Use | Event | Meaning (value) |
+|---|---|---|---|
+| 0xaa | prepare a program change | 9 | ready: the CPU sets the buffers and sends the next command |
+| 0xc2 | idle | 4 | command taken (after every command) |
+| 0xd0 | find the null symbol | 3 | correlation, above 1000 = found |
+| 0xc9 | coarse frequency | 8 | offset in steps |
+| 0xf7 | fine synchronisation | 7 | offset, within +-1000 |
+| 0xe4 | reception | 5, 1, 2, 6 | symbol stored (its number; starts the decoding jobs waiting for it), new frame, and two control values |
+| 0xd7 | spectrum | 10 | below 0x2800 = interferer, position in item 0x1b66a |
+
+The search tries the four modes in turn. After five rounds without a
+correlation it reports no signal. Without event 4 the firmware waits forever in
+b7036964; that was the first stall. "Taken after every command", the order of
+the events and the meanings of 5, 1, 2 and 6 are inferred from the handlers.
+
+### Error corrector, 0x02048000
+
+Not software, as this document said before. It does the depuncturing, the
+Viterbi decoding and the energy dispersal of the FIC and of each MSC
+subchannel. The settings are those of EN 300 401:
+
+- 0x02048004, 08: generators 0x5b, 0x79, 0x65 (octal 133, 171, 145; 133 twice);
+- 0x02048018-28, once per segment: puncturing vector, steps minus one, number of
+  blocks. The 24 vectors PI_1 to PI_24 are at e28ba8e0. The FIC uses 21 blocks
+  of PI_16 and 3 of PI_15. Last segment: 6 steps with 0xcccccc;
+- 0x0204802c = 0x221 (x^9 + x^5 + 1), 0x02048030 = all ones: energy dispersal;
+- 0x02048000 = 0xa0000 starts; results: 0x02048044 >> 16 and 0x0204804c >> 8,
+  taken as error counts.
+
+Input: soft bits of 4 bits (from the buffer sizes: 2304 bits of a FIC block fill
+576 units of 16 bits), gathered through 16 pointers, one for each bit index
+modulo 16. For the MSC the pointers run through a ring of 136 rows, which does
+the time deinterleaving (b70479a0). Sign and order of the soft bits were not
+determined. Output: packed bytes in ordinary memory, address from b7039a68. The
+completion interrupt comes from pipeline 4 (b703a5ac). The CPU does the rest:
+FIB parsing, MP2 and AAC decoding.
+
+### Towards reception
+
+"The firmware's own code" includes the MCP code. There are three ways in:
+
+- A. IQ samples into the SCP buffers, running the MCP code. Needs the
+  instruction set to be worked out from 1568 instructions of about 96 bits, with
+  no manual, assembler or reference trace. Open-ended.
+- B. IQ samples into a native replacement of the MCP code (synchronisation, FFT,
+  differential demodulation, frequency deinterleaving, soft bits), with the
+  events above, and a model of the error corrector, which is hardware. Only
+  the MCP code is replaced. Steps: registers and interrupts (done); error
+  corrector and its pipelines, testable alone with an encoded FIC; reception
+  events with soft bits computed from an ensemble multiplex, until the station
+  list fills; OFDM front end and a file option. The last two take the most time.
+- C. Decoded FIC and MSC bytes at the output of the error corrector. The least
+  work, and only a fallback: it skips everything before the FIB parser.
+
+Test signal: a generator for one mode I ensemble with one service (FIC,
+energy dispersal, convolutional code, interleaving, pi/4-DQPSK, OFDM) can test
+the parts against each other. Recordings at 2.048 Msps in the common format of
+unsigned 8-bit I and Q pairs (`rtl_sdr`) fit the output rate of the SCP: such a
+file replaces the tuner, mixer and resampler, one file per channel.
+
+`dabfm.rs` answers commands of a separate tuner module and does not help.
 
 ## Other blocks
 
@@ -203,8 +347,14 @@ timer was found.
 ## Overlays
 
 The image holds six chains. Chain 0 is resident; chains 1-5 are the overlays
-meta_oly1, 2, 4, 5 and 6. Their load path from flash has not been
-examined, nor when the firmware needs them.
+meta_oly1, 2, 4, 5 and 6. They run in the radio memory. Thread 1 loads them from
+the update image in flash (b2002328, b20023ec): 1 and 2 at 0x37000000, 4, 5 and 6
+at 0x37018798. DAB loads 1, 4 and then 5; 6 is likely FM.
+
+The loader finds the index of compressed blocks ("enco") through the word at
+flash offset 8. That area belongs to the boot loader and is not part of the
+update image, so `fs2340_serial.rs` supplies the word. Without it no overlay
+loads.
 
 ## Not located
 
