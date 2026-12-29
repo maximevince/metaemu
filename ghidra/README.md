@@ -141,9 +141,12 @@ Short version for V4.5.13 customisation 0082:
 - The reachable reboots funnel a *mask* through `app_cmd_dispatch(0xd, mask)`
   -> UI event `0x100d` -> `0x105` -> `boot_status_or7(mask)` -> reset. The masks
   actually used are `0x0f` (`swreboot`), `0x40` (`factoryreset`) and `0x20`
-  (`softapupdate.updatemoderequest`). None sets the DFU bit `0x10`.
+  (network update, `sys.isu.control`). None sets the DFU bit `0x10`. This is read
+  from the code; it was not run to completion in the emulator.
 
-So on this firmware DFU recovery is reached by the cold-boot key combination
-(Standby/Mode + Alarm), not from the application. Proven in the emulator:
+No path from the application to DFU was found. The published power-on key
+combination (Standby/Mode + Alarm) was confirmed on a Majority Touro, not on
+the CR-ST100S. The meaning of the bit also comes from that radio's boot loader;
+the Kenwood's own is not in the update file. Seen in the emulator:
 entering `enter_dfu_recovery` makes `[0x0201503c]=0x10` and reaches the reset
 path; `monitor mmio-read 0201503c` confirms the value.

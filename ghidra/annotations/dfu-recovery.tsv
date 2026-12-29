@@ -40,5 +40,5 @@ note	b209207c	Event 0x105: the reboot sequence. D1.6 = mask (event arg); b209218
 # --- user-reachable restart masks (none is the DFU bit 0x10) ---
 func	b20f7930	nr_swreboot_set	netremote.sys.swreboot setter: app_cmd_dispatch(0xd, 0xf) -> plain reboot, mask 0x0f.
 func	b20f8858	nr_factoryreset_set	netremote.sys.factoryreset setter: app_cmd_dispatch(0xd, 0x40) -> reboot with mask 0x40.
-func	b20f89e4	nr_softapupdate_req	netremote.platform.softapupdate.updatemoderequest setter: on request 1 posts event (0xd, 0x20) -> reboot with mask 0x20 (Wi-Fi soft-AP update), NOT the DFU bit 0x10.
+func	b20f89e4	nr_isu_control_set	netremote.sys.isu.control setter (node 0x10108200): value 1 with an update known sends app_cmd_dispatch(0xd, 0x20) -> reboot with mask 0x20 (install the network update).
 func	b20cf3ac	update_confirm	Update-confirm handler: post_ui_event(0x20, 0x105) -> reboot with mask 0x20.
