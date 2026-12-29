@@ -38,7 +38,7 @@ enum Kind {
     DivSi3, UDivSi3, ModSi3, UModSi3,
     MulDi3, UModDi3,
     BnMulAddWords, BnMulWords, BnSqrWords, BnAddWords, BnSubWords,
-    BnMulComba8, BnSqrComba8, BnSqrComba4,
+    BnMulComba8, BnSqrComba8, BnSqrComba4, BnMulComba4, BnModWord,
     Udelay,
     DspGain,
     DspSkip,
@@ -76,6 +76,45 @@ const SIGS: &[(Kind, &[u32])] = &[
     (Kind::DspGain, &[0xA3090C20, 0x86080626, 0xB9081FE8, 0xA71FFE75, 0x0218E005]),
     (Kind::BnSqrComba4, &[0xB92003E8, 0x82000040, 0xA319C440, 0x03100004, 0xC611C1C3, 0x00300604, 0x01300604, 0x00180404, 0x01180404]),
 ];
+
+/// The same routines as compiled into FS2340 (V4.5.13). The libgcc helpers are
+/// MiniM code there: their words are the expanded instructions, so the
+/// two-word ones count once. The OpenSSL ones are plain META code.
+const SIGS_FS2340: &[(Kind, &[u32])] = &[
+    (Kind::MulDi3, &[0xB92801E8, 0xA3194440, 0x00200404, 0x221FFFF8, 0x2227FFF8, 0x01300404, 0x5610A064, 0x64010664, 0x01380604, 0x53196040, 0x00280404, 0x65109663]),
+    (Kind::UModDi3, &[0xB92003E8, 0x82000180, 0x0F288024, 0x00280404, 0x00300404, 0xA51FFC6C, 0x01300604, 0xA00005C4, 0x70009601, 0xA0000D34, 0x7217FFF8, 0xA00027F4]),
+    (Kind::BnModWord, &[0xB92003E8, 0x0A180000, 0xA319C820, 0xA0000064, 0x0207FFFE, 0xA00002A0, 0xC620C142, 0x00300604, 0x03300004, 0x56290424, 0x16290062, 0x02000004]),
+    (Kind::BnMulAddWords, &[0xB92003E8, 0x82000140, 0x1B100000, 0xA517FE74, 0xA319C820, 0xA319C440, 0xA517FEEC, 0x14318C3C, 0xA0000F3C, 0x0610C122, 0xA517FDEC, 0x0611C222]),
+    (Kind::BnMulWords, &[0xB92003E8, 0x82000140, 0x1B100000, 0xA517FF74, 0xA51FFE74, 0xA51FFEEC, 0xA517FFEC, 0x1400003C, 0xA0000E7C, 0xA727FEEC, 0xA73FFFEC, 0x02000004]),
+    (Kind::BnSqrWords, &[0xB92003E8, 0x82000100, 0x1F308024, 0xA3194820, 0x00300604, 0xA000099C, 0x06214122, 0xA527FF6C, 0x0620C122, 0xA527FEEC, 0x06214222, 0xA527FE6C]),
+    (Kind::BnAddWords, &[0xB92801E8, 0x82000040, 0x1E288022, 0xA3188880, 0xA3188460, 0xA3110820, 0x1400003C, 0xA0000B7C, 0x86108122, 0x87388124, 0x86388222, 0x87308222]),
+    (Kind::BnSubWords, &[0xB92800E8, 0x1A100000, 0x1400003C, 0xA00009DC, 0x0630C324, 0x07308322, 0x07188228, 0x0718C226, 0x0610C128, 0x07108126, 0x0700C122, 0x0728C324]),
+    (Kind::BnMulComba8, &[0xB92003E8, 0x82000200, 0xA3110820, 0x00380604, 0xC611C022, 0xC61901A3, 0x01380404, 0xA51FFF74, 0x03100004, 0x03180004, 0xA527FEEC]),
+    (Kind::BnMulComba4, &[0xB92003E8, 0x82000100, 0xA3110820, 0x00380604, 0xC611C022, 0xC61901A3, 0x01380604, 0xA517FF74, 0x03180004, 0x03100004, 0xA527FEEC]),
+    (Kind::BnSqrComba8, &[0xB92003E8, 0x82000100, 0x00200604, 0xC61101A3, 0x03100004, 0x01380604, 0x00380604, 0xA527FF6C, 0x01180404, 0x0620C222, 0x00180404, 0xA527FEEC]),
+    (Kind::BnSqrComba4, &[0xB92003E8, 0x82000080, 0x00200604, 0xC61101A3, 0x03100004, 0x01380604, 0x00380604, 0xA527FF6C, 0x01180404, 0x0620C222, 0x00180404, 0xA527FEEC]),
+];
+
+/// The FS2340 MiniM window that holds the libgcc helpers (start, end PC).
+const FS2340_LIB_WINDOW: (u32, u32) = (0x8090_0000, 0x80A0_0000);
+
+/// Average cost of the FS2340 routines in core cycles, measured with
+/// METAEMU_HLE_VERIFY=1 (`hle_report`): the library divides one bit at a time,
+/// so its divisions cost far more than on the other modules. The boot depends
+/// on the relative speed of the two threads, so these have to be realistic.
+fn fs2340_cycles(kind: Kind, words: u32) -> Option<u32> {
+    let n = if (words as i32) < 0 { 0 } else { words };
+    Some(match kind {
+        Kind::MulDi3 => 71,
+        Kind::UModDi3 => 703,
+        Kind::BnModWord => 20 + 728 * n,
+        Kind::BnMulAddWords | Kind::BnMulWords => 20 + 110 * n,
+        Kind::BnAddWords | Kind::BnSubWords => 15 + 22 * n,
+        Kind::BnMulComba8 => 6160,
+        Kind::BnSqrComba8 => 3690,
+        _ => return None,
+    })
+}
 
 /// Prologue of the 0286 audio DSP kernels (`MOV D0FrT,A0FrP; ADD A0FrP,
 /// A0StP,#0x18; MSETL [A0StP++],D0Ar6..D0.7`). A function with this prologue
@@ -131,6 +170,8 @@ struct Check {
     d1: Option<u32>,
     writes: Vec<(u32, u32)>,
     args: [u32; 4],
+    charged: u32,
+    start_cycles: u64,
 }
 
 #[derive(Default, Clone)]
@@ -138,6 +179,8 @@ pub struct HleState {
     checks: Vec<Check>,
     /// kind -> (calls handled, verified ok, verify mismatches)
     stats: BTreeMap<Kind, (u64, u64, u64)>,
+    /// Verify mode: kind -> (guest cycles, cycles the native version charges).
+    cycles: BTreeMap<Kind, (u64, u64)>,
     /// Located firmware routines (entry pc, kind, signature).
     found: Vec<(u32, Kind, &'static [u32])>,
     /// 64 KiB pages (pc >> 16) that contain an entry: cheap per-step filter.
@@ -251,6 +294,13 @@ impl MetaCpu {
                 }
                 Out { d0: Some(c as u32), d1: None, writes: m.w, cycles: 20 + 55 * n.max(0) as u32 }
             }
+            // BN_ULONG BN_mod_word(const BIGNUM *a, BN_ULONG w): a = { d, top, .. }
+            Kind::BnModWord => {
+                let (d, top, w) = (m.rd(r), m.rd(r.wrapping_add(4)) as i32, x as u64);
+                if w == 0 || top > MAX_WORDS { return None; }
+                let rem = (0..top.max(0) as u32).rev().fold(0u64, |c, i| (c << 32 | m.rd(d + 4 * i) as u64) % w);
+                Out { d0: Some(rem as u32), d1: None, writes: vec![], cycles: 20 + 100 * top.max(0) as u32 }
+            }
             // void bn_sqr_words(BN_ULONG *r, const BN_ULONG *a, int n)
             Kind::BnSqrWords => {
                 let n = y as i32;
@@ -285,10 +335,11 @@ impl MetaCpu {
             }
             // void bn_mul_comba8(BN_ULONG *r, BN_ULONG *a, BN_ULONG *b): r[0..16] = a[0..8] * b[0..8]
             // void bn_sqr_comba{8,4}(BN_ULONG *r, const BN_ULONG *a)
-            Kind::BnMulComba8 | Kind::BnSqrComba8 | Kind::BnSqrComba4 => {
+            Kind::BnMulComba8 | Kind::BnSqrComba8 | Kind::BnSqrComba4 | Kind::BnMulComba4 => {
                 let (n, bp, cyc) = match kind {
                     Kind::BnMulComba8 => (8u32, y, 3300),
                     Kind::BnSqrComba8 => (8, x, 2100),
+                    Kind::BnMulComba4 => (4, y, 900),
                     _ => (4, x, 600),
                 };
                 let av: Vec<u64> = (0..n).map(|i| m.rd(x + 4 * i) as u64).collect();
@@ -312,14 +363,14 @@ impl MetaCpu {
     /// Scan RAM for the firmware routine signatures (each must be unique).
     fn hle_scan(&mut self) {
         self.hle.scans += 1;
-        fn scan_words(base: u32, rd: impl Fn(usize) -> u32, n: usize, found: &mut Vec<(u32, Kind, &'static [u32])>) {
-            let mut firsts: Vec<u32> = SIGS.iter().map(|s| s.1[0]).chain([DSP_PROLOGUE[0], DSP_TXMODE_ENTRY[0]]).collect();
+        fn scan_words(sigs: &[(Kind, &'static [u32])], base: u32, rd: impl Fn(usize) -> u32, n: usize, found: &mut Vec<(u32, Kind, &'static [u32])>) {
+            let mut firsts: Vec<u32> = sigs.iter().map(|s| s.1[0]).chain([DSP_PROLOGUE[0], DSP_TXMODE_ENTRY[0]]).collect();
             firsts.sort_unstable();
             firsts.dedup();
             for i in 0..n.saturating_sub(16) {
                 let w0 = rd(i);
                 if firsts.binary_search(&w0).is_err() { continue; }
-                for &(kind, sig) in SIGS {
+                for &(kind, sig) in sigs {
                     if sig[0] == w0 && sig.iter().enumerate().all(|(k, &w)| rd(i + k) == w) {
                         found.push((base + 4 * i as u32, kind, sig));
                     }
@@ -349,11 +400,20 @@ impl MetaCpu {
         let mut found = Vec::new();
         // Coremem (0x80000000..0x80050000) is banked, read it word by word.
         let m = &self.memory;
-        scan_words(0x8000_0000, |i| m.read32(0x8000_0000 + 4 * i as u32).unwrap_or(0), 0x5_0000 / 4, &mut found);
+        let sigs = if m.fs2340 { SIGS_FS2340 } else { SIGS };
+        scan_words(sigs, 0x8000_0000, |i| m.read32(0x8000_0000 + 4 * i as u32).unwrap_or(0), 0x5_0000 / 4, &mut found);
         for (base, data) in m.ram_slices() {
-            if base < 0x8005_0000 { continue; }
+            if base < 0x8005_0000 && !m.fs2340 { continue; }
             let rd = |i: usize| data.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            scan_words(base, rd, data.len() / 4, &mut found);
+            scan_words(sigs, base, rd, data.len() / 4, &mut found);
+        }
+        if m.fs2340 {
+            // Plain code runs from the 0xb... alias of RAM; MiniM code has to be
+            // expanded before comparing.
+            for f in &mut found { if f.0 < 0x4000_0000 { f.0 |= 0x8000_0000; } }
+            for pc in (FS2340_LIB_WINDOW.0..FS2340_LIB_WINDOW.1).step_by(4) {
+                if let Some(&(k, sig)) = sigs.iter().find(|s| self.fs2340_code_is(pc, s.1)) { found.push((pc, k, sig)); }
+            }
         }
         // SDK <= 2.6 cores run from the 0x4000_0000 alias of the DDR: register
         // the routines there too, or the RSA key generation is never native.
@@ -427,7 +487,9 @@ impl MetaCpu {
             if self.hle.page_bits.get(pg >> 6).map_or(true, |w| w >> (pg & 63) & 1 == 0) { return None; }
             let &(_, k, sig) = self.hle.found.iter().find(|e| e.0 == pc)?;
             // Re-check the code words (the region may have been overwritten).
-            if !sig.iter().enumerate().all(|(i, &w)| self.memory.read32(pc + 4 * i as u32).ok() == Some(w)) { return None; }
+            let same = if self.memory.fs2340 { self.fs2340_code_is(pc, sig) }
+                else { sig.iter().enumerate().all(|(i, &w)| self.memory.read32(pc + 4 * i as u32).ok() == Some(w)) };
+            if !same { return None; }
             k
         };
         if let (None, Some(ks)) = (rom, std::env::var("METAEMU_HLE_KINDS").ok()) { let nm = format!("{:?}", kind); if !ks.split(',').any(|k| nm.starts_with(k)) { return None; } }
@@ -445,9 +507,14 @@ impl MetaCpu {
             if ex.contains(&pc) { return None; }
         }
         let (ret, sp) = (r.d1[4], r.a0[0]);
-        let out = self.hle_eval(kind, args)?;
+        let mut out = self.hle_eval(kind, args)?;
+        if self.memory.fs2340 {
+            let words = match kind { Kind::BnModWord => self.memory.read32(args[0].wrapping_add(4)).unwrap_or(0), Kind::BnAddWords | Kind::BnSubWords => args[3], _ => args[2] };
+            out.cycles = fs2340_cycles(kind, words).unwrap_or(out.cycles);
+        }
         if verify && std::env::var("METAEMU_HLE_VERIFY_KINDS").map_or(true, |ks| { let nm = format!("{:?}", kind); ks.split(',').any(|k| nm.starts_with(k)) }) {
-            self.hle.checks.push(Check { kind, thread: t as u8, ret, sp, d0: out.d0, d1: out.d1, writes: out.writes, args });
+            self.hle.checks.push(Check { kind, thread: t as u8, ret, sp, d0: out.d0, d1: out.d1, writes: out.writes, args,
+                charged: out.cycles, start_cycles: self.thread_cycles[t & 3] });
             return None;
         }
         for &(a, v) in &out.writes { let _ = self.memory.write32(a, v); }
@@ -480,6 +547,9 @@ impl MetaCpu {
             let g = self.memory.read32(a).unwrap_or(0);
             if g != v && bad.len() < 8 { bad.push(format!("[{:08x}] {:08x} != hle {:08x}", a, g, v)); }
         }
+        let cy = self.hle.cycles.entry(c.kind).or_default();
+        cy.0 += self.thread_cycles[t & 3] - c.start_cycles;
+        cy.1 += c.charged as u64;
         let s = self.hle.stats.entry(c.kind).or_default();
         if bad.is_empty() { s.1 += 1; } else {
             s.2 += 1;
@@ -496,7 +566,18 @@ impl MetaCpu {
         for (k, (n, ok, bad)) in &self.hle.stats {
             s += &format!("  {:<14} {:>12} {:>10} {:>6}\n", format!("{:?}", k), n, ok, bad);
         }
+        for (k, (guest, native)) in &self.hle.cycles {
+            s += &format!("  {:<14} guest cycles {:>14}, native charge {:>14}\n", format!("{:?}", k), guest, native);
+        }
         Some(s)
+    }
+
+    /// The instructions at `pc`, expanded if they are MiniM code, equal `sig`.
+    fn fs2340_code_is(&self, mut pc: u32, sig: &[u32]) -> bool {
+        sig.iter().all(|&w| match self.fetch_fs2340_instruction(pc) {
+            Ok((v, width)) => { pc = pc.wrapping_add(width); v == w }
+            Err(_) => false,
+        })
     }
 }
 
