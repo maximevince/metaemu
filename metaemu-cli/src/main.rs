@@ -400,6 +400,17 @@ enum Commands {
         audio_wav: Option<PathBuf>,
     },
 
+    /// Disassemble FS2340 code from the extracted application image
+    DisasmFs2340 {
+        /// Directory produced by extract_fs2340_modules.py
+        #[arg(long, value_name = "DIR")]
+        extracted: PathBuf,
+
+        /// Execution address range START:END in hex (repeatable)
+        #[arg(long, value_name = "START:END", required = true)]
+        range: Vec<String>,
+    },
+
     /// Boot the FS2340 application image from extracted decoded modules (HLE)
     RunFs2340 {
         /// Directory produced by extract_fs2340_modules.py
@@ -451,6 +462,22 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::RunRam { map, id, hw, max_instr, step, breakpoint, dump_regs } => {
             run_ram(&map, id, hw, max_instr, step, breakpoint, dump_regs)
+        }
+        Commands::DisasmFs2340 { extracted, range } => {
+            use std::io::Write;
+            let cpu = metaemu_core::fs2340::load_fs2340_extracted(&extracted, 0, 2)?;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for r in &range {
+                let (start, end) = r.split_once(':').ok_or_else(|| anyhow::anyhow!("range must be START:END"))?;
+                let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16);
+                let (mut pc, end) = (parse(start)?, parse(end)?);
+                while pc < end {
+                    let (line, width) = cpu.fs2340_disassemble(pc);
+                    writeln!(out, "{line}")?;
+                    pc = pc.checked_add(width).ok_or_else(|| anyhow::anyhow!("range wraps"))?;
+                }
+            }
+            Ok(())
         }
         Commands::RunFs2340 { extracted, update_image, flash_dump, panel_ppm, chain, thread, max_instr, step, breakpoint, dump_regs } => {
             let cpu = metaemu_core::fs2340::load_fs2340_with_flash(

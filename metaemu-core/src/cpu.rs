@@ -1130,7 +1130,7 @@ impl MetaCpu {
         }
     }
 
-    fn fetch_fs2340_instruction(&mut self, pc: u32) -> Result<(u32, u32), String> {
+    fn fetch_fs2340_instruction(&self, pc: u32) -> Result<(u32, u32), String> {
         if !self.minim_enabled_at(pc) {
             // Plain META32 code; the memory layer handles the 0xb... alias.
             return Ok((self.memory.read32(pc).map_err(|e| e.to_string())?, 4));
@@ -1174,6 +1174,18 @@ impl MetaCpu {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
         Ok((core, 4 * n as u32))
+    }
+
+    /// Format one FS2340 instruction as `pc word name args`; also return its PC width.
+    /// Undecodable MiniM halfwords are reported as data so a sweep can resume.
+    pub fn fs2340_disassemble(&self, pc: u32) -> (String, u32) {
+        match self.fetch_fs2340_instruction(pc) {
+            Ok((word, width)) => match crate::isa::lookup(word) {
+                Some(t) => (format!("{pc:08x} {word:08x} {:7} {}", t.name, Self::disasm_args(t, word, pc)), width),
+                None => (format!("{pc:08x} {word:08x} ?"), width),
+            },
+            Err(_) => (format!("{pc:08x} -------- data"), 4),
+        }
     }
 
     pub fn fetch_instruction(&mut self) -> Result<u32, MemError> {

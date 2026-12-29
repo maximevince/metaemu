@@ -85,7 +85,7 @@ const INT_DTO: u32 = 1 << 3;  // Data transfer over
 const INT_TXDR: u32 = 1 << 4; // TX data request (FIFO has room)
 const INT_RXDR: u32 = 1 << 5; // RX data request (FIFO has data)
 const _INT_DCRC: u32 = 1 << 6; // Data CRC error
-const _INT_RTO: u32 = 1 << 8;  // Response timeout / boot ack received
+const INT_RTO: u32 = 1 << 8;  // Response timeout / boot ack received
 const _INT_SBE: u32 = 1 << 13; // Start bit error
 const _INT_HLE: u32 = 1 << 14; // Hardware locked write error
 const _INT_ACD: u32 = 1 << 15; // Auto command done
@@ -174,6 +174,10 @@ pub struct DwMmc {
     /// peripheral's lock: that inverted the MMC/IRQ lock order and froze the
     /// UI under traffic).
     pub net_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// With no card attached, end commands that expect a response with a
+    /// response timeout, as the hardware does. Off by default: the FS2026
+    /// machines rely on the success reply to unmodelled commands.
+    absent_card_times_out: bool,
 }
 
 impl DwMmc {
@@ -197,7 +201,22 @@ impl DwMmc {
             dma_write: false,
             cmd_done_pending: false,
             net_pending: Default::default(),
+            absent_card_times_out: false,
         }
+    }
+
+    /// FS2340 (Venice X) instance: SD host for the WLAN card at 0x02014800.
+    pub(crate) fn new_fs2340(
+        irq: std::sync::Arc<std::sync::Mutex<crate::peripherals::SystemIrqController>>,
+    ) -> Self {
+        let mut host = Self::new(0x0201_4800);
+        host.irq = Some(irq);
+        // sdHostInit installs sdHostIsr (0xb21b2a2c) as interrupt 24 of the
+        // peripheral group, which starts at line 64 (the NOR serial port is
+        // installed as 28 and arrives on line 92).
+        host.irq_num = 64 + 24;
+        host.absent_card_times_out = true;
+        host
     }
 
     /// Whether the controller is in IDMAC (internal-DMA) mode: true once the
@@ -278,6 +297,13 @@ impl DwMmc {
                 "[MMC] CMD{} arg={:#010x} data={} rw={} resp={}",
                 cmd_idx, cmdarg, data_expected, if rw { "W" } else { "R" }, resp_type
             );
+        }
+
+        if self.absent_card_times_out && self.sdio_dev.is_none() {
+            // CMD bit 6 = response expected; nothing on the bus will answer.
+            let timeout = if cmd_reg & (1 << 6) != 0 { INT_RTO } else { 0 };
+            self.raise_int(INT_CMD_DONE | timeout);
+            return;
         }
 
         match cmd_idx {
@@ -613,8 +639,9 @@ impl DwMmc {
         let idx = off / 4;
         match off {
             CTRL => {
-                // Bits 1 (reset FIFO), 2 (DMA reset): self-clearing, complete instantly.
-                let v = val & !0x6;
+                // Bits 0 (controller reset, FS2340 polls it), 1 (reset FIFO),
+                // 2 (DMA reset): self-clearing, complete instantly.
+                let v = val & !if self.absent_card_times_out { 0x7 } else { 0x6 };
                 if val & 0x2 != 0 { self.fifo.clear(); }
                 self.regs[idx] = v;
             }
@@ -733,4 +760,39 @@ fn trace_extra() -> bool {
 fn mmc_irq_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| crate::env_flag!("METAEMU_TRACE_MMCIRQ"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peripherals::SystemIrqController;
+    use std::sync::{Arc, Mutex};
+
+    const FS2340: u32 = 0x0201_4800;
+
+    fn fs2340_host() -> DwMmc {
+        DwMmc::new_fs2340(Arc::new(Mutex::new(SystemIrqController::new_fs2340())))
+    }
+
+    #[test]
+    fn fs2340_reset_and_clock_update_handshakes_complete() {
+        let mut host = fs2340_host();
+        host.write32(FS2340, 0x0200_0007).unwrap();
+        assert_eq!(host.read32(FS2340).unwrap(), 0x0200_0000);
+        host.write32(FS2340 + 0x80, 0x401).unwrap();
+        assert_eq!(host.read32(FS2340 + 0x80).unwrap(), 0x400);
+        host.write32(FS2340 + 0x2c, 0x8020_2000).unwrap();
+        assert_eq!(host.read32(FS2340 + 0x2c).unwrap() >> 31, 0);
+        assert_eq!(host.read32(FS2340 + 0x44).unwrap(), 0);
+    }
+
+    #[test]
+    fn fs2340_absent_card_times_out_only_when_a_response_is_expected() {
+        let mut host = fs2340_host();
+        host.write32(FS2340 + 0x2c, 0x8000_0000).unwrap(); // CMD0
+        assert_eq!(host.read32(FS2340 + 0x44).unwrap(), INT_CMD_DONE);
+        host.write32(FS2340 + 0x44, u32::MAX).unwrap();
+        host.write32(FS2340 + 0x2c, 0x8000_0045).unwrap(); // CMD5
+        assert_eq!(host.read32(FS2340 + 0x44).unwrap(), INT_CMD_DONE | INT_RTO);
+    }
 }

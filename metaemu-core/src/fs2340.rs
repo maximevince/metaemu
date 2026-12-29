@@ -9,7 +9,7 @@
 use crate::cpu::MetaCpu;
 use crate::memory::{MemRegion, Memory};
 use crate::peripherals::{
-    fs2340_adc::Fs2340Adc, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
+    fs2340_adc::Fs2340Adc, dw_mmc::DwMmc, fs2340_reset_bank::Fs2340ResetBank, fs2340_startup::Fs2340Startup,
     fs2340_dma::Fs2340Dma, fs2340_panel::Fs2340PanelGpio, fs2340_serial::{FlashWindow, Fs2340Serial}, IrqShare, Peripheral, SystemIrqController,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -176,7 +176,7 @@ pub fn load_fs2340_with_flash(
         aux_serial,
         Arc::new(Mutex::new(Fs2340Adc::default())),
         Arc::new(Mutex::new(Fs2340Startup::default())),
-        Arc::new(Mutex::new(Fs2340ResetBank::default())),
+        Arc::new(Mutex::new(DwMmc::new_fs2340(irq.clone()))),
         Arc::new(Mutex::new(Fs2340ResetBank::panel_control())),
     ];
     for peripheral in peripherals {
