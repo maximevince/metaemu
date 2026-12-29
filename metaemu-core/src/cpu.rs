@@ -36,6 +36,8 @@ macro_rules! env_val { ($n:literal) => {{
 mod hle;
 #[path = "cdmcu.rs"]
 mod cdmcu;
+#[path = "debugger.rs"]
+pub mod debugger;
 #[cfg(all(test, feature = "jit"))]
 #[path = "jit_test.rs"]
 mod jit_test;
@@ -499,6 +501,24 @@ mod fs2340_cpu_tests {
     }
 
     #[test]
+    fn fs2340_decode_cache_notices_rewritten_code() {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        memory.add_region(crate::memory::MemRegion::ram(0x3300_0000, 0x1000, "code".into()));
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let mut cpu = MetaCpu::new(memory, irq);
+        cpu.start_fs2340(&[(1, 0xb380_0000, 0)]);
+        // Plain code (bit 23 set, bit 20 clear) runs from the 0xb... alias.
+        cpu.memory.add_region(crate::memory::MemRegion::ram(0x3380_0000, 0x1000, "plain".into()));
+        for word in [0x0200_0104u32, 0x0200_0204] {
+            cpu.memory.write32(0x3380_0000, word).unwrap();
+            assert!(cpu.fs2340_line(0xb380_0000).is_none());
+            assert_eq!(cpu.fs2340_fetch_line(0xb380_0000).unwrap().insn, word);
+            assert_eq!(cpu.fs2340_line(0xb380_0000).unwrap().insn, word);
+        }
+    }
+
+    #[test]
     fn fs2340_blocking_txstat_read_consumes_one_kick() {
         let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
         memory.fs2340 = true;
@@ -716,6 +736,8 @@ pub struct MetaCpu {
     hle: hle::HleState,
     /// CD-drive MCU on the ROM UART link (cdmcu.rs).
     cdmcu: cdmcu::CdMcu,
+    /// Watchpoints and controlled execution (debugger.rs).
+    dbg: debugger::DebugState,
 }
 
 /// Line buffer for METAEMU_TRACE_STRINGS serial byte capture.
@@ -1078,6 +1100,7 @@ impl MetaCpu {
             uxx_rq: 0x8000_0000,
             hle: Default::default(),
             cdmcu: Default::default(),
+            dbg: Default::default(),
             pc_write_log: std::env::var("METAEMU_TRACE_PC").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).map(|p| (p, Vec::new())),
             stop_rom: std::env::var("METAEMU_STOP_ROM").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
         }
@@ -1207,31 +1230,7 @@ impl MetaCpu {
         let first = read_hw(&self.memory, linear)?;
         let words = crate::isa::minim::instruction_words(first);
         let second = if words == 2 { Some(read_hw(&self.memory, linear.wrapping_add(2))?) } else { None };
-        let decoded = second.and_then(|second| {
-            let prefix = u32::from(first);
-            let core = u32::from(second);
-            // Extended ANDcc/ORcc/XORcc with operand replacement (HTP TRM
-            // 3.3.13/39/59). Match before the old table's broader logic row.
-            if prefix & 0xe000 == 0xe000 && core & 0x0c01 == 0x0401
-                && matches!(core >> 12, 2..=4)
-            {
-                let flags = (prefix & 0x1000) << 15;
-                let unit = (core & 0x0200) << 15;
-                let dest = ((prefix >> 8) & 15) << 19;
-                let source1 = ((prefix >> 5) & 7) << 14;
-                let source2 = (prefix & 31) << 9;
-                return Some(((core & 0xf000) << 16 | 0x0400_0000 | flags | unit
-                    | dest | source1 | source2 | (core & 0x01ff), 2));
-            }
-            if first & 0xff00 == 0xb300 && core & 0xc201 == 0x4201 {
-                // Long MOVTT uses the unit-to-unit register fields. Model the
-                // register transfer without emitting a hardware trace record.
-                let source = u32::from((first >> 4) & 15);
-                let dest = u32::from(first & 15);
-                return Some((0xa300_0000 | (source << 19) | (dest << 14) | (core & 0x3dfe), 2));
-            }
-            None
-        }).or_else(|| crate::isa::minim::decode(first, second));
+        let decoded = crate::isa::minim::decode_htp(first, second);
         let Some((core, n)) = decoded else {
             return Err(format!("MiniM decode failed at PC {pc:#010x} RAM {linear:#010x}: first {first:04x} second {second:04x?}"));
         };
@@ -1241,7 +1240,7 @@ impl MetaCpu {
     /// The cached instruction at `pc`, if its page is unchanged since decoding.
     #[inline]
     fn fs2340_line(&self, pc: u32) -> Option<Fs2340Line> {
-        let e = self.icache2[((pc >> 2) & 0xFFFF) as usize];
+        let e = *self.icache2.get(((pc >> 2) & 0xFFFF) as usize)?;
         let hit = e.key == pc | self.minim_enabled_at(pc) as u32
             && e.gen == self.memory.code_gen[e.page as usize] && e.epoch == self.memory.code_epoch;
         hit.then_some(e)
@@ -1259,7 +1258,7 @@ impl MetaCpu {
             gen: self.memory.code_gen[page as usize], epoch: self.memory.code_epoch,
         };
         if self.icache_on && pc & 3 == 0 && (start & 0xFFF) + len <= 0x1000 && self.memory.is_plain_mem(start) {
-            self.icache2[((pc >> 2) & 0xFFFF) as usize] = line;
+            if let Some(e) = self.icache2.get_mut(((pc >> 2) & 0xFFFF) as usize) { *e = line; }
         }
         Ok(line)
     }
@@ -1588,6 +1587,7 @@ impl MetaCpu {
         true
     }
     fn ld8(&mut self, a: u32) -> Result<u32, String> {
+        if self.dbg.watching { self.debug_access(a, 1, None); }
         match self.memory.read8(a) { Ok(v) => Ok(v as u32), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, None); Ok(0) } Err(e) => Err(e.to_string()) }
     }
     /// TXUXXRXRQ request: DREADY(31) RDnWR(16) thread(13:12) reg(8:4) unit(3:0).
@@ -1623,6 +1623,7 @@ impl MetaCpu {
         } else { None }
     }
     fn ld32(&mut self, a: u32) -> Result<u32, String> {
+        if self.dbg.watching { self.debug_access(a, 4, None); }
         if a == 0x0480_FFF0 { return Ok(self.uxx_dt); }
         if a == 0x0480_FFF8 { return Ok(self.uxx_rq); }
         if let Some((t, r)) = Self::uct_reg(a) {
@@ -1651,6 +1652,7 @@ impl MetaCpu {
         }
     }
     fn st8(&mut self, a: u32, v: u32) -> Result<(), String> {
+        if self.dbg.watching { self.debug_access(a, 1, Some(v & 0xff)); }
         if !self.watch.is_empty() { self.watch_hit(a, v, 1); }
         match self.memory.write8(a, v as u8) { Ok(()) => Ok(()), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, Some(v)); Ok(()) } Err(e) => Err(e.to_string()) }
     }
@@ -1667,6 +1669,7 @@ impl MetaCpu {
         if s.len() >= 3 { Some(s) } else { None }
     }
     fn st32(&mut self, a: u32, v: u32) -> Result<(), String> {
+        if self.dbg.watching { self.debug_access(a, 4, Some(v)); }
         if let Some((pc, log)) = self.pc_write_log.as_mut() { if *pc == self.threads[self.active_thread as usize].regs.pc { log.push((self.instruction_count, a, v)); } }
         // METAEMU_TRACE_STRINGS: imageA passes message strings by value to its
         // front-panel write helper (FUN_e0000a30); log the string argument.
@@ -2525,7 +2528,8 @@ impl MetaCpu {
         }
         }
         if !pc_flagged {} else if let Some(bp) = self.breakpoints.get_mut(&pc) {
-            if bp.enabled && !self.single_step {
+            // Not inside a nested `guest_call`, which cannot be stopped.
+            if bp.enabled && !self.single_step && self.pinned.is_none() {
                 bp.hit_count += 1;
                 self.stop_reason = StopReason::Breakpoint;
                 return Ok(self.stop_reason);

@@ -197,6 +197,11 @@ impl Memory {
         xl(addr)
     }
 
+    pub fn is_fs2340(&self) -> bool { self.fs2340 }
+
+    /// Address of the storage behind `addr`: equal for two aliases.
+    pub fn canonical(&self, addr: u32) -> u32 { self.translate_address(addr) }
+
     pub fn new() -> Self {
         Self::with_audio(Arc::new(crate::audio::AudioBus::new()))
     }

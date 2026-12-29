@@ -1,0 +1,37 @@
+# DSP and FPU instructions. FS2340 application code does not use them, so they
+# only decode with the right length and appear as opaque operations. Their
+# register effects are NOT modelled.
+
+with : phase=1 {
+
+dspname: "ADD" is major=0 { }
+dspname: "SUB" is major=1 { }
+dspname: "AND" is major=2 { }
+dspname: "OR" is major=3 { }
+dspname: "XOR" is major=4 { }
+dspname: "SHIFT" is major=5 { }
+dspname: "MUL" is major=6 { }
+dspname: "BITOP" is major=7 { }
+
+# Bit 8 marks the DSP variant of an unconditional ALU instruction. For
+# immediates it is both low bits set.
+:DSP.^dspname word is b26=0 & b25=0 & b8=1 & dspname & word { dsp(word:4); }
+:DSP.IMM.^dspname word is b26=0 & b25=1 & low2=3 & dspname & word { dsp(word:4); }
+:DSP.IMMSHIFT word is major=5 & b26=0 & b25=1 & b8=1 & word { dsp(word:4); }
+:DSP.SHIFTcc word is major=5 & b26=1 & b8=1 & word { dsp(word:4); }
+:DSP.^dspname^"cc" word is b26=1 & b25=0 & u5=15 & b0=0 & dspname & word { dsp(word:4); }
+:DSP.MISC word is op24=0xaa & b8=1 & word { dsp(word:4); }
+:DSP.MOV word is major=9 & word { dsp(word:4); }
+
+# Marker of the exporter for a MiniM instruction without a known expansion.
+:UNKNOWN is word=0xffffff00 { unknown_minim(); }
+
+:FPU word is major=15 & (b27=0 | b26=0 | b25=0 | b24=0 | b0=0) & word { fpu(word:4); }
+:FPU.MSET word is (op24=0xbe | op24=0xbf) & word { fpu(word:4); }
+:FPU.MGET word is (op24=0xce | op24=0xcf) & word { fpu(word:4); }
+
+# Quick rotate: AND/OR/XOR with the second operand rotated by A?.2 or A?.3.
+:QUICKROT word is (major=2 | major=3 | major=4) & b26=0 & b25=0 & b8=0 & b6=1 & word { quickrot(word:4); }
+:QUICKROTcc word is (major=2 | major=3 | major=4) & b26=1 & b25=1 & b0=1 & word { quickrot(word:4); }
+
+} # phase=1
