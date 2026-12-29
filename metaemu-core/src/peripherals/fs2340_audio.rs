@@ -385,3 +385,95 @@ impl Peripheral for Fs2340AudioDma {
     fn as_any(&self) -> &dyn Any { self }
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST_BASE: u32 = 0x3200_0000;
+    const BUFFER: u32 = 0x3200_1000;
+    const FRAMES: u32 = 48;
+
+    struct Rig { memory: Memory, dma: Fs2340AudioDma, ports: [Arc<Mutex<dyn Peripheral>>; 4], bus: Arc<AudioBus> }
+
+    /// Two descriptors of 48 frames (1 ms each), the second one the last.
+    fn rig(port: u32) -> Rig {
+        let mut memory = Memory::with_audio_path(crate::audio::AudioPath::Off);
+        memory.fs2340 = true;
+        memory.add_region(crate::memory::MemRegion::ram(LIST_BASE, 0x2000, "test-ram".into()));
+        for n in 0..2 {
+            let node = LIST_BASE + 0x20 * n;
+            let end = if n == 1 { LIST_END } else { 0 };
+            memory.write32(node + 4, end | ENABLE | LIST | FRAMES * 2).unwrap();
+            memory.write32(node + 8, port).unwrap();
+            memory.write32(node + 24, BUFFER + n * FRAMES * 8).unwrap();
+            memory.write32(node + 28, (node + 0x20) >> 2).unwrap();
+        }
+        for i in 0..FRAMES * 4 { memory.write32(BUFFER + 4 * i, (i + 1) << 16 | 0xffff).unwrap(); }
+        let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
+        let regs = Arc::new(Mutex::new(Fs2340AudioRegs::new(irq.clone())));
+        let bus = Arc::new(AudioBus::new());
+        let ports = Fs2340AudioPort::all(&regs);
+        Rig { memory, dma: Fs2340AudioDma::new(regs, irq, bus.clone()), ports, bus }
+    }
+
+    impl Rig {
+        fn start(&mut self, channel: u32) {
+            self.ports[3].lock().unwrap().write32(CLOCK, 0x0c50_0000).unwrap();
+            let base = DMA + CHANNEL_SIZE * channel;
+            self.dma.write32(base, LIST_BASE).unwrap();
+            self.dma.write32(base + 4, IRQ_ENABLE | LIST).unwrap();
+            assert_ne!(self.dma.read32(base + 4).unwrap() & ENABLE, 0);
+        }
+        fn poll_at(&mut self, us: u64) {
+            self.memory.now_us = us;
+            self.dma.bus_poll(&mut self.memory);
+        }
+        fn status(&mut self) -> u32 { self.dma.read32(DMA + 12).unwrap() }
+    }
+
+    #[test]
+    fn fs2340_audio_out_plays_a_list_in_real_time() {
+        let mut rig = rig(I2S_OUT);
+        rig.start(0);
+        rig.poll_at(10_000);
+        assert_eq!(rig.bus.stats().0, 0, "nothing plays before the port runs");
+        rig.ports[1].lock().unwrap().write32(I2S_OUT + 4, RUN).unwrap();
+        rig.ports[1].lock().unwrap().write32(I2S_OUT + 0x84, RUN).unwrap();
+
+        rig.poll_at(10_000);
+        assert_eq!(rig.memory.next_audio_us, Some(11_000));
+        assert_eq!(rig.dma.read32(DMA + 16).unwrap(), (LIST_BASE + 0x20) >> 2);
+        rig.poll_at(10_999);
+        assert_eq!(rig.status() & COMPLETE, 0);
+        rig.poll_at(11_000);
+        assert_ne!(rig.status() & COMPLETE, 0);
+        rig.dma.write32(DMA + 12, 0).unwrap();
+        assert_eq!(rig.status(), 0);
+
+        // The end of the list stops the channel and starves the port.
+        rig.poll_at(12_000);
+        assert_ne!(rig.status() & COMPLETE, 0);
+        assert_eq!(rig.dma.read32(DMA + 4).unwrap() & ENABLE, 0);
+        assert_eq!(rig.ports[1].lock().unwrap().read32(I2S_OUT + 0x88).unwrap(), UNDERRUN);
+        assert_eq!(rig.memory.next_audio_us, None);
+
+        assert_eq!(rig.bus.format(), AudioFormat { sample_rate: 48_000, channels: 2 });
+        let samples = rig.bus.drain(usize::MAX);
+        assert!(samples.into_iter().eq(1..=4 * FRAMES as i16));
+    }
+
+    #[test]
+    fn fs2340_audio_in_records_into_the_list() {
+        let mut rig = rig(I2S_IN);
+        rig.dma.aux = (1..=20i16).flat_map(i16::to_le_bytes).collect();
+        rig.start(1);
+        rig.ports[0].lock().unwrap().write32(I2S_IN + 4, RUN).unwrap();
+        rig.poll_at(1_000_000);
+        rig.poll_at(1_001_000);
+        assert_eq!(rig.memory.read32(BUFFER).unwrap(), 1 << 16);
+        assert_eq!(rig.memory.read32(BUFFER + 19 * 4).unwrap(), 20 << 16);
+        assert_eq!(rig.memory.read32(BUFFER + 20 * 4).unwrap(), 0, "silence after the input ends");
+        assert_eq!(rig.bus.stats().0, 0);
+    }
+}
