@@ -31,7 +31,12 @@ use anyhow::{Context, Result};
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Stored in slots that do not decode. No META instruction uses this word.
+/// Stored for MiniM instructions that the decoder does not know. Their length
+/// is still known, so a disassembler can continue after them. No META
+/// instruction uses this word.
+const UNKNOWN_WORD: u32 = 0xffff_ff00;
+
+/// Stored in slots that hold erased or no code.
 const INVALID_WORD: u32 = 0xffff_ffff;
 
 /// Gaps between loader records up to this size stay inside one block.
@@ -41,15 +46,16 @@ const MERGE_GAP: u32 = 0x1000;
 const ALIAS: u32 = 0x8000_0000;
 
 /// Code ranges of V4.5.13 by storage address: chain, name, start, end, MiniM.
+/// A text section can be followed by the linker's long jump stubs.
 /// The mode follows from counting `MOV PC,D1RtP` in both encodings.
 const CODE: &[(usize, &str, u32, u32, bool)] = &[
     (0, "l0_0", 0x3189_5000, 0x3189_9720, false),
     (0, "t0_text", 0x3189_9720, 0x318c_867c, true),
     (0, "lib0_plain", 0x318d_3ac0, 0x318d_4030, false),
     (0, "l0_1", 0x318d_8888, 0x318d_e44c, false),
-    (0, "t1_text", 0x3200_0000, 0x321e_f3ac, true),
+    (0, "t1_text", 0x3200_0000, 0x321e_f4c8, true),
     (0, "l1_text", 0x3300_0000, 0x3302_e5d0, true),
-    (0, "t1_plain", 0x3380_0000, 0x338a_b608, false),
+    (0, "t1_plain", 0x3380_0000, 0x338a_ced8, false),
     (0, "l1_2", 0x33c0_0000, 0x33ce_ed44, false),
     (0, "lib0", 0x8088_0000, 0x8089_0ca4, true),
     (0, "t0_plain", 0x8089_0ca8, 0x8089_4968, false),
@@ -174,7 +180,11 @@ fn expand(text: &[u8], bytes: &mut Vec<u8>) -> usize {
                 bytes.extend_from_slice(&word.to_le_bytes());
                 if halves == 2 { wide[slot / 8] |= 1 << (slot % 8); }
             }
-            None => bytes.extend_from_slice(&INVALID_WORD.to_le_bytes()),
+            None if first == 0xffff => bytes.extend_from_slice(&INVALID_WORD.to_le_bytes()),
+            None => {
+                bytes.extend_from_slice(&UNKNOWN_WORD.to_le_bytes());
+                if minim::instruction_words(first) == 2 { wide[slot / 8] |= 1 << (slot % 8); }
+            }
         }
     }
     let offset = bytes.len();
