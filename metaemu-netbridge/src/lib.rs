@@ -109,6 +109,12 @@ pub struct NetConfig {
     /// (10.0.2.2 -> host 127.0.0.1) and connections to other addresses are
     /// dropped, so the firmware never reaches the real Internet.
     pub airgap: bool,
+    /// Outbound port redirects on the gateway address, (guest_port, host_port):
+    /// a connection the guest makes to 10.0.2.2:guest_port goes to
+    /// 127.0.0.1:host_port instead, so unprivileged mock servers can answer
+    /// port 80/443/123 traffic. Replies look like they came from the original
+    /// guest-side destination port.
+    pub redirects: Vec<(u16, u16)>,
 }
 
 // ---------------------------------------------------------------- capture / tap
@@ -268,7 +274,7 @@ impl NetBridge {
         let (tg, nt) = (to_guest.clone(), notify.clone());
         let (cap2, tap2) = (capture.clone(), tap.clone());
         std::thread::Builder::new().name("metaemu-net".into()).spawn(move || {
-            let mut st = Stack::new(cfg.verbose, tg, nt, tcp_fwd, udp_fwd, cap2, tap2, airgap);
+            let mut st = Stack::new(cfg.verbose, tg, nt, tcp_fwd, udp_fwd, cap2, tap2, airgap, cfg.redirects.clone());
             st.run(from_guest);
         })?;
         Ok(Self { to_net, to_guest, notify, capture, tap })
@@ -403,6 +409,7 @@ struct Stack {
     cap: Arc<Capture>,
     tap: Arc<TapHub>,
     airgap: bool,
+    redirects: Vec<(u16, u16)>,
     ip_id: u16,
     t0: Instant,
 }
@@ -411,7 +418,7 @@ fn now_ms(t0: Instant) -> SInstant { SInstant::from_millis(t0.elapsed().as_milli
 
 impl Stack {
     fn new(verbose: bool, out: Arc<Mutex<VecDeque<Vec<u8>>>>, notify: Arc<Mutex<Option<Notify>>>,
-           tcp_fwd: Vec<(TcpListener, u16)>, udp_fwd: Vec<UdpFwd>, cap: Arc<Capture>, tap: Arc<TapHub>, airgap: bool) -> Self {
+           tcp_fwd: Vec<(TcpListener, u16)>, udp_fwd: Vec<UdpFwd>, cap: Arc<Capture>, tap: Arc<TapHub>, airgap: bool, redirects: Vec<(u16, u16)>) -> Self {
         let mut dev = VDev::default();
         let t0 = Instant::now();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
@@ -425,7 +432,7 @@ impl Stack {
         Self {
             verbose, iface, dev, sockets: SocketSet::new(vec![]), guest_mac: None, guest_ip: GUEST_IP,
             conns: HashMap::new(), next_id: 1, next_port: 49152, udp: Vec::new(), tcp_fwd, udp_fwd,
-            ev_tx, ev_rx, out, notify, cap, tap, airgap, ip_id: 1, t0,
+            ev_tx, ev_rx, out, notify, cap, tap, airgap, redirects, ip_id: 1, t0,
         }
     }
 
@@ -453,6 +460,10 @@ impl Stack {
 
     fn log(&self, m: impl FnOnce() -> String) {
         if self.verbose { eprintln!("[NET] {}", m()); } else { log::debug!("{}", m()); }
+    }
+
+    fn host_port(&self, dst: Ipv4Addr, dport: u16) -> u16 {
+        if dst == GATEWAY_IP { self.redirects.iter().find(|&&(g, _)| g == dport).map(|&(_, h)| h).unwrap_or(dport) } else { dport }
     }
 
     fn flush(&mut self) -> bool {
@@ -542,7 +553,7 @@ impl Stack {
         if s.listen(IpListenEndpoint { addr: Some(dst.into()), port: dport }).is_err() { return; }
         let handle = self.sockets.add(s);
         let id = self.next_id; self.next_id += 1;
-        let target = SocketAddr::new(host_ip(dst).into(), dport);
+        let target = SocketAddr::new(host_ip(dst).into(), self.host_port(dst, dport));
         let desc = format!("tcp {}:{} -> {}", src, sport, target);
         self.log(|| format!("{} (connecting)", desc));
         let tx = self.ev_tx.clone();
@@ -588,9 +599,10 @@ impl Stack {
                 self.udp.len() - 1
             }
         };
+        let hp = self.host_port(dst, dport);
         let n = &mut self.udp[idx];
         n.last = now;
-        let _ = n.sock.send_to(payload, SocketAddrV4::new(host_ip(dst), dport));
+        let _ = n.sock.send_to(payload, SocketAddrV4::new(host_ip(dst), hp));
     }
 
     // ------------------------------------------------ network -> guest

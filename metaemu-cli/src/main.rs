@@ -403,6 +403,11 @@ enum Commands {
         #[arg(long = "net-airgap")]
         net_airgap: bool,
 
+        /// Redirect an outbound guest connection to the gateway port to a
+        /// different host port: GUESTPORT:HOSTPORT (repeatable), e.g. 80:8080
+        #[arg(long = "net-redirect", value_name = "GUEST:HOST")]
+        net_redirect: Vec<String>,
+
         /// Connect the WiFi SDIO port (sd8782) to the host network
         /// (user-mode NAT, same virtual network as --net)
         #[arg(long)]
@@ -676,6 +681,11 @@ enum Commands {
         #[arg(long = "net-airgap")]
         net_airgap: bool,
 
+        /// Redirect an outbound guest connection to the gateway port to a
+        /// different host port: GUESTPORT:HOSTPORT (repeatable), e.g. 80:8080
+        #[arg(long = "net-redirect", value_name = "GUEST:HOST")]
+        net_redirect: Vec<String>,
+
         #[command(flatten)]
         gdb: GdbOptions,
     },
@@ -711,7 +721,7 @@ fn main() -> anyhow::Result<()> {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
         }
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, gdb } => {
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
@@ -722,7 +732,8 @@ fn main() -> anyhow::Result<()> {
             }
             if wifi || !net_fwd.is_empty() {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-                metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap.clone(), tap: net_tap.clone(), airgap: net_airgap })?;
+                let redirects = parse_redirects(&net_redirect)?;
+                metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap.clone(), tap: net_tap.clone(), airgap: net_airgap, redirects })?;
             }
             let mut flash_state = flash_state
                 .map(|path| metaemu_core::fs2340_flash::FlashState::open(&cpu, &path)).transpose()?;
@@ -758,12 +769,13 @@ fn main() -> anyhow::Result<()> {
         Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav, gdb } => {
             run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav, &gdb)
         }
-        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav, gdb } => {
+        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav, gdb } => {
             if no_usb { std::env::set_var("METAEMU_NO_USB", "1"); std::env::remove_var("METAEMU_USB_DIR"); }
             let wifi = wifi && !no_wifi;
             let net = if (net || !net_fwd.is_empty()) && !no_eth || wifi {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-                Some(metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap, tap: net_tap, airgap: net_airgap })
+                let redirects = parse_redirects(&net_redirect)?;
+                Some(metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap, tap: net_tap, airgap: net_airgap, redirects })
             } else { None };
             run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, save_flash, net, wifi, usb_dir, hw, autodetect_hw, dump_hw, audio_wav, &gdb)
         }
@@ -811,6 +823,14 @@ const HARNESS_BUF: u32 = 0x3400_1000;
 const HARNESS_SP: u32 = 0x3408_0000;
 /// Sentinel return address: not mapped, so reaching it is recognised.
 const HARNESS_RET: u32 = 0xEFF0_0000;
+
+fn parse_redirects(v: &[String]) -> anyhow::Result<Vec<(u16, u16)>> {
+    v.iter().map(|r| {
+        let (g, h) = r.split_once(':').ok_or_else(|| anyhow::anyhow!("net-redirect expects GUESTPORT:HOSTPORT, got '{r}'"))?;
+        Ok((g.trim().parse::<u16>().map_err(|_| anyhow::anyhow!("bad guest port in '{r}'"))?,
+            h.trim().parse::<u16>().map_err(|_| anyhow::anyhow!("bad host port in '{r}'"))?))
+    }).collect()
+}
 
 fn parse_hex_u32(s: &str) -> Option<u32> {
     u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
