@@ -222,8 +222,7 @@ impl EmulatorApp {
         println!("metaemu-ui: Flash Boot mode");
         let flash_str = flash_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid flash path"))?;
         let usb_dir = std::env::var("METAEMU_USB_DIR").ok().map(PathBuf::from);
-        let mut cpu = create_cpu_from_flash_lle(flash_str, usb_dir)?;
-        cpu.trace_enabled = std::env::var_os("METAEMU_TRACE_RING").is_some();
+        let cpu = create_cpu_from_flash_lle(flash_str, usb_dir)?;
         Self::new_internal(cpu, scale)
     }
 
@@ -231,8 +230,7 @@ impl EmulatorApp {
     pub fn new_flash_skin(flash_path: PathBuf, scale: u32, skin: SkinView) -> anyhow::Result<Self> {
         let flash_str = flash_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid flash path"))?;
         let usb_dir = std::env::var("METAEMU_USB_DIR").ok().map(PathBuf::from);
-        let mut cpu = create_cpu_from_flash_lle(flash_str, usb_dir)?;
-        cpu.trace_enabled = std::env::var_os("METAEMU_TRACE_RING").is_some();
+        let cpu = create_cpu_from_flash_lle(flash_str, usb_dir)?;
         Self::new_internal_skin(cpu, scale, Some(skin))
     }
 
@@ -250,6 +248,7 @@ impl EmulatorApp {
     }
 
     fn new_internal_skin(mut cpu: MetaCpu, scale: u32, skin: Option<SkinView>) -> anyhow::Result<Self> {
+        cpu.trace_enabled = std::env::var_os("METAEMU_TRACE_RING").is_some();
         // Initialize SDL
         let sdl = sdl3::init()?;
         let video = sdl.video()?;
