@@ -916,13 +916,13 @@ fn harness_fork_case(cpu: &mut MetaCpu, thread: u8, func: u32, args: [u32; 6], m
         let r = &cpu.threads[thread as usize].regs;
         let insns = cpu.instruction_count.saturating_sub(start);
         response = format!("{} pc={:08x} insns={} d0re0={:08x} d1re0={:08x} d1rtp={:08x} sp={:08x}", status, pcs, insns, r.d0[0], r.d1[0], r.d1[4], r.a0[0]);
-        if !detail.is_empty() { response.push_str(&format!(" detail={}", detail.replace('\n', " "))); }
         if let Some((a, n)) = read {
             let mut v = Vec::with_capacity(n as usize);
             for i in 0..n { v.push(cpu.memory.read8(a.wrapping_add(i)).unwrap_or(0)); }
             response.push_str(" mem=");
             for b in &v { response.push_str(&format!("{:02x}", b)); }
         }
+        if !detail.is_empty() { response.push_str(&format!(" detail={}", detail.replace('\n', " "))); }
         fd_write_all(fds[1], response.as_bytes());
         unsafe { libc::close(fds[1]); libc::_exit(0); }
     }
@@ -987,6 +987,17 @@ fn run_call_fs2340(update: UpdateImage, chain: usize, thread: u8, call_thread: u
             for i in 0..n { v.push(cpu.memory.read8(a.wrapping_add(i)).unwrap_or(0)); }
             let hex: String = v.iter().map(|b| format!("{:02x}", b)).collect();
             println!("DATA {}", hex);
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("W ") {
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.len() != 2 { println!("ERR usage W addr hexdata"); let _ = std::io::stdout().flush(); continue; }
+            let (Some(a), Some(data)) = (parse_hex_u32(p[0]), parse_hex_bytes(p[1])) else { println!("ERR bad field"); let _ = std::io::stdout().flush(); continue; };
+            match cpu.memory.write_bytes(a, &data) {
+                Ok(()) => println!("OK"),
+                Err(e) => println!("ERR {}", e),
+            }
             let _ = std::io::stdout().flush();
             continue;
         }
