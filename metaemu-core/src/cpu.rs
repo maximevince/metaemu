@@ -975,6 +975,10 @@ pub struct MetaCpu {
     pub rom_unimpl_seen: HashSet<(u32, u32)>,
     /// Hardware thread forced to run during a nested guest call (HLE).
     pub pinned: Option<u8>,
+    /// Fork-call harness (metaemu-cli call-fs2340): run only harness_thread,
+    /// without the scheduler, timers or IRQ delivery.
+    pub harness_mode: bool,
+    pub harness_thread: u8,
     /// METAEMU_CALLWATCH: entries still waiting for their return.
     pub call_pending: Vec<PendingCall>,
     /// Custom fix hooks for firmware workarounds (PC -> callback).
@@ -1356,6 +1360,8 @@ impl MetaCpu {
             hw_lock: None,
             rom_unimpl_seen: HashSet::new(),
             pinned: None,
+            harness_mode: false,
+            harness_thread: 0,
             call_pending: Vec::new(),
             fix_hooks: HashMap::new(),
             pc_filter: Box::new([0u64; 1024]),
@@ -2079,7 +2085,54 @@ impl MetaCpu {
     }
 
     // ---------------- main step ----------------
+    /// Prepare `thread` for a direct call of `func` with the META ABI:
+    /// D1Ar1=D1.3, D0Ar2=D0.3, D1Ar3=D1.2, D0Ar4=D0.2, D1Ar5=D1.1, D0Ar6=D0.1;
+    /// `sp` is A0StP (grows up), `ret` is the sentinel return address. Only
+    /// `thread` runs, with the scheduler and interrupts off, so a call is
+    /// reproducible from the same parent state. Must be called after a fork
+    /// or on a machine that is not needed any more.
+    pub fn harness_setup(&mut self, thread: u8, func: u32, args: [u32; 6], sp: u32, ret: u32) {
+        self.harness_mode = true;
+        self.harness_thread = thread;
+        self.active_thread = thread;
+        let th = &mut self.threads[thread as usize];
+        th.running = true;
+        th.halted = false;
+        let gbp = th.regs.a1[0];
+        let mut r = std::mem::take(&mut th.regs);
+        r.d0 = [0; 32];
+        r.d1 = [0; 32];
+        r.a0 = [0; 32];
+        r.a1 = [0; 32];
+        r.a1[0] = gbp;
+        r.a0[0] = sp;
+        r.a0[1] = sp; // A0FrP: a valid frame base in case the callee saves/restores it
+        r.d1[4] = ret;
+        r.d1[3] = args[0];
+        r.d0[3] = args[1];
+        r.d1[2] = args[2];
+        r.d0[2] = args[3];
+        r.d1[1] = args[4];
+        r.d0[1] = args[5];
+        r.pc = func;
+        r.pcx = 0;
+        r.istat = false;
+        r.waiting = false;
+        r.kicks = 0;
+        r.kicks_i = 0;
+        r.rd_fifo = RdCell::default();
+        r.ct[2] &= !0xf;
+        r.tr = [0; 8];
+        th.regs = r;
+        self.last_fault = None;
+        self.stop_reason = StopReason::None;
+    }
+
     pub fn step(&mut self) -> Result<StopReason> {
+        if self.harness_mode {
+            self.active_thread = self.harness_thread;
+            return self.step_body();
+        }
         self.step_prologue();
         if self.jit_on && !self.single_step && self.pinned.is_none() && !self.dbg_any {
             return if self.memory.fs2340 { self.fs2340_run() } else { self.fast_run() };

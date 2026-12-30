@@ -31,12 +31,14 @@ use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use std::collections::{HashMap, VecDeque};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
@@ -97,6 +99,126 @@ pub struct NetConfig {
     pub forwards: Vec<PortForward>,
     /// Log connections and DHCP/DNS activity.
     pub verbose: bool,
+    /// Write every frame exchanged with the guest to this pcap file (DLT_EN10MB).
+    pub pcap: Option<PathBuf>,
+    /// Listen on ADDR:PORT: a harness connects once for a length-prefixed
+    /// bidirectional raw-frame stream (injects frames into the guest and sees
+    /// every frame the guest or the network stack sends towards it).
+    pub tap: Option<String>,
+    /// Air-gapped research mode: DNS answers every A query with the gateway
+    /// (10.0.2.2 -> host 127.0.0.1) and connections to other addresses are
+    /// dropped, so the firmware never reaches the real Internet.
+    pub airgap: bool,
+}
+
+// ---------------------------------------------------------------- capture / tap
+
+/// Classic libpcap writer (little-endian, Ethernet link type).
+struct Capture {
+    out: Mutex<Option<BufWriter<File>>>,
+}
+
+impl Capture {
+    fn open(path: Option<&std::path::Path>) -> Result<Arc<Self>> {
+        let mut out = None;
+        if let Some(path) = path {
+            if let Some(dir) = path.parent() { if !dir.as_os_str().is_empty() { std::fs::create_dir_all(dir).ok(); } }
+            let f = File::create(path).with_context(|| format!("net: cannot create pcap {}", path.display()))?;
+            let mut w = BufWriter::new(f);
+            w.write_all(&0xa1b2_c3d4u32.to_le_bytes())?; // magic
+            w.write_all(&2u16.to_le_bytes())?;           // version major
+            w.write_all(&4u16.to_le_bytes())?;           // version minor
+            w.write_all(&0i32.to_le_bytes())?;           // thiszone
+            w.write_all(&0u32.to_le_bytes())?;           // sigfigs
+            w.write_all(&65535u32.to_le_bytes())?;       // snaplen
+            w.write_all(&1u32.to_le_bytes())?;           // DLT_EN10MB
+            w.flush()?;
+            out = Some(w);
+        }
+        Ok(Arc::new(Self { out: Mutex::new(out) }))
+    }
+
+    fn frame(&self, data: &[u8]) {
+        let mut g = self.out.lock().unwrap();
+        let Some(w) = g.as_mut() else { return };
+        let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let n = data.len().min(65535) as u32;
+        let _ = w.write_all(&(d.as_secs() as u32).to_le_bytes());
+        let _ = w.write_all(&((d.subsec_micros()) as u32).to_le_bytes());
+        let _ = w.write_all(&n.to_le_bytes());
+        let _ = w.write_all(&(data.len() as u32).to_le_bytes());
+        let _ = w.write_all(&data[..n as usize]);
+        let _ = w.flush();
+    }
+}
+
+struct TapHub {
+    clients: Mutex<Vec<SyncSender<Vec<u8>>>>,
+    to_guest: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    notify: Arc<Mutex<Option<Notify>>>,
+    cap: Arc<Capture>,
+}
+
+impl TapHub {
+    fn broadcast(&self, f: &[u8]) {
+        let mut v = self.clients.lock().unwrap();
+        let mut i = 0;
+        while i < v.len() {
+            match v[i].try_send(f.to_vec()) {
+                Ok(()) => i += 1,
+                Err(TrySendError::Full(_)) => i += 1,
+                Err(TrySendError::Disconnected(_)) => { v.swap_remove(i); }
+            }
+        }
+    }
+
+    /// A raw Ethernet frame from the harness: deliver it to the guest as if
+    /// it came from the gateway, and log it in the pcap.
+    fn inject(&self, f: Vec<u8>) {
+        if f.len() < 14 || f.len() > 65535 { return; }
+        self.cap.frame(&f);
+        let mut q = self.to_guest.lock().unwrap();
+        if q.len() >= 4096 { q.pop_front(); }
+        q.push_back(f);
+        if let Some(n) = self.notify.lock().unwrap().as_ref() { n(); }
+    }
+}
+
+fn spawn_tap(addr: &str, hub: Arc<TapHub>) -> Result<()> {
+    let listener = TcpListener::bind(addr).with_context(|| format!("net: cannot listen for tap on {addr}"))?;
+    let bound = listener.local_addr()?;
+    eprintln!("[TAP] raw frame tap listening on {bound} (u32-be length + Ethernet frame, both directions)");
+    std::thread::Builder::new().name("metaemu-tap".into()).spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(stream) = conn else { continue };
+            let _ = stream.set_nodelay(true);
+            let Ok(mut rd) = stream.try_clone() else { continue };
+            let mut wr = stream;
+            let (tx, rx) = sync_channel::<Vec<u8>>(512);
+            hub.clients.lock().unwrap().push(tx);
+            let h = hub.clone();
+            std::thread::spawn(move || {
+                let mut len = [0u8; 4];
+                loop {
+                    if rd.read_exact(&mut len).is_err() { break; }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n > 65535 { break; }
+                    let mut buf = vec![0u8; n];
+                    if rd.read_exact(&mut buf).is_err() { break; }
+                    eprintln!("[TAP] inject {} B frame", n);
+                    h.inject(buf);
+                }
+                eprintln!("[TAP] client read side closed");
+            });
+            std::thread::spawn(move || {
+                while let Ok(f) = rx.recv() {
+                    let len = (f.len() as u32).to_be_bytes();
+                    if wr.write_all(&len).is_err() || wr.write_all(&f).is_err() { break; }
+                }
+            });
+        }
+    })?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- public handle
@@ -108,6 +230,8 @@ pub struct NetBridge {
     to_net: Sender<Vec<u8>>,
     to_guest: Arc<Mutex<VecDeque<Vec<u8>>>>,
     notify: Arc<Mutex<Option<Notify>>>,
+    capture: Arc<Capture>,
+    tap: Arc<TapHub>,
 }
 
 impl NetBridge {
@@ -133,16 +257,29 @@ impl NetBridge {
         let (to_net, from_guest) = channel();
         let to_guest = Arc::new(Mutex::new(VecDeque::new()));
         let notify: Arc<Mutex<Option<Notify>>> = Arc::new(Mutex::new(None));
+        let pcap_path = cfg.pcap.clone().or_else(|| std::env::var_os("METAEMU_PCAP").map(PathBuf::from));
+        let tap_addr = cfg.tap.clone().or_else(|| std::env::var("METAEMU_TAP").ok());
+        let capture = Capture::open(pcap_path.as_deref())?;
+        if pcap_path.is_some() { eprintln!("[PCAP] capturing frames to {}", pcap_path.as_ref().unwrap().display()); }
+        let tap = Arc::new(TapHub { clients: Mutex::new(Vec::new()), to_guest: to_guest.clone(), notify: notify.clone(), cap: capture.clone() });
+        if let Some(addr) = tap_addr.as_deref() { spawn_tap(addr, tap.clone())?; }
+        let airgap = cfg.airgap || std::env::var_os("METAEMU_NET_AIRGAP").is_some();
+        if airgap { eprintln!("[NET] airgap mode: DNS -> gateway 10.0.2.2, external connections dropped"); }
         let (tg, nt) = (to_guest.clone(), notify.clone());
+        let (cap2, tap2) = (capture.clone(), tap.clone());
         std::thread::Builder::new().name("metaemu-net".into()).spawn(move || {
-            let mut st = Stack::new(cfg.verbose, tg, nt, tcp_fwd, udp_fwd);
+            let mut st = Stack::new(cfg.verbose, tg, nt, tcp_fwd, udp_fwd, cap2, tap2, airgap);
             st.run(from_guest);
         })?;
-        Ok(Self { to_net, to_guest, notify })
+        Ok(Self { to_net, to_guest, notify, capture, tap })
     }
 
     /// Frame transmitted by the radio (without FCS).
-    pub fn send(&self, frame: Vec<u8>) { let _ = self.to_net.send(frame); }
+    pub fn send(&self, frame: Vec<u8>) {
+        self.capture.frame(&frame);
+        self.tap.broadcast(&frame);
+        let _ = self.to_net.send(frame);
+    }
 
     /// Next frame for the radio, if any.
     pub fn recv(&self) -> Option<Vec<u8>> { self.to_guest.lock().unwrap().pop_front() }
@@ -263,6 +400,9 @@ struct Stack {
     ev_rx: Receiver<Event>,
     out: Arc<Mutex<VecDeque<Vec<u8>>>>,
     notify: Arc<Mutex<Option<Notify>>>,
+    cap: Arc<Capture>,
+    tap: Arc<TapHub>,
+    airgap: bool,
     ip_id: u16,
     t0: Instant,
 }
@@ -271,7 +411,7 @@ fn now_ms(t0: Instant) -> SInstant { SInstant::from_millis(t0.elapsed().as_milli
 
 impl Stack {
     fn new(verbose: bool, out: Arc<Mutex<VecDeque<Vec<u8>>>>, notify: Arc<Mutex<Option<Notify>>>,
-           tcp_fwd: Vec<(TcpListener, u16)>, udp_fwd: Vec<UdpFwd>) -> Self {
+           tcp_fwd: Vec<(TcpListener, u16)>, udp_fwd: Vec<UdpFwd>, cap: Arc<Capture>, tap: Arc<TapHub>, airgap: bool) -> Self {
         let mut dev = VDev::default();
         let t0 = Instant::now();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
@@ -285,7 +425,7 @@ impl Stack {
         Self {
             verbose, iface, dev, sockets: SocketSet::new(vec![]), guest_mac: None, guest_ip: GUEST_IP,
             conns: HashMap::new(), next_id: 1, next_port: 49152, udp: Vec::new(), tcp_fwd, udp_fwd,
-            ev_tx, ev_rx, out, notify, ip_id: 1, t0,
+            ev_tx, ev_rx, out, notify, cap, tap, airgap, ip_id: 1, t0,
         }
     }
 
@@ -320,6 +460,8 @@ impl Stack {
         {
             let mut q = self.out.lock().unwrap();
             for f in self.dev.tx.drain(..) {
+                self.cap.frame(&f);
+                self.tap.broadcast(&f);
                 if q.len() >= MAX_GUEST_QUEUE { q.pop_front(); }
                 q.push_back(f);
             }
@@ -380,6 +522,10 @@ impl Stack {
     }
 
     fn guest_syn(&mut self, src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16) {
+        if self.airgap && dst != GATEWAY_IP && (u32::from(dst) & 0xFFFF_FF00) != 0x0A00_0200 {
+            self.log(|| format!("airgap: drop tcp {}:{} -> {}:{}", src, sport, dst, dport));
+            return;
+        }
         let key = (src, sport, dst, dport);
         if let Some((&id, c)) = self.conns.iter().find(|(_, c)| c.key == Some(key)) {
             // A repeated SYN, unless the connection was already open: then the
@@ -418,6 +564,10 @@ impl Stack {
         let payload = &u[8..ulen];
         if dport == 67 { self.dhcp(payload); return; }
         if !is_unicast(dst) { return; }
+        if self.airgap && dst != GATEWAY_IP && (u32::from(dst) & 0xFFFF_FF00) != 0x0A00_0200 {
+            self.log(|| format!("airgap: drop udp {}:{} -> {}:{}", src, sport, dst, dport));
+            return;
+        }
         if dst == GATEWAY_IP {
             if dport == 53 { self.dns(SocketAddrV4::new(src, sport), payload); return; }
             // Reply to a forwarded UDP port.
@@ -671,6 +821,13 @@ impl Stack {
     fn dns(&mut self, guest: SocketAddrV4, q: &[u8]) {
         let Some((name, qtype, qend)) = parse_dns_question(q) else { return };
         let query = q[..qend].to_vec();
+        if self.airgap {
+            let ips: Vec<Ipv4Addr> = if qtype == 1 || qtype == 255 { vec![GATEWAY_IP] } else { Vec::new() };
+            self.log(|| format!("dns {} type {} -> airgap {:?}", name, qtype, ips));
+            let reply = dns_reply(&query, qtype, Some(&ips));
+            self.send_udp(SocketAddrV4::new(GATEWAY_IP, 53), guest, &reply);
+            return;
+        }
         let tx = self.ev_tx.clone();
         let verbose = self.verbose;
         std::thread::spawn(move || {
@@ -784,7 +941,7 @@ mod tests {
             s.write_all(&b).unwrap();
         });
         let fwd_port = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
-        let nb = NetBridge::start(NetConfig { forwards: vec![format!("tcp:{}:80", fwd_port).parse().unwrap()], verbose: true }).unwrap();
+        let nb = NetBridge::start(NetConfig { forwards: vec![format!("tcp:{}:80", fwd_port).parse().unwrap()], verbose: true, ..Default::default() }).unwrap();
 
         let mut dev = VDev::default();
         let t0 = Instant::now();

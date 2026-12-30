@@ -1255,7 +1255,7 @@ fn main() -> anyhow::Result<()> {
         app.image_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if wifi && !no_wifi {
             let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-            metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+            metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
         }
         let res = app.run();
         app.emu.quit.store(true, Ordering::Release);
@@ -1440,9 +1440,9 @@ fn main() -> anyhow::Result<()> {
         let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
         let st = lock_emu(&app.emu);
         if wifi {
-            metaemu_netbridge::attach_wifi(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+            metaemu_netbridge::attach_wifi(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
         } else {
-            metaemu_netbridge::attach(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+            metaemu_netbridge::attach(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
         }
     }
     let res = app.run();

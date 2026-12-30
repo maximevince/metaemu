@@ -4,8 +4,8 @@ use clap::{Parser, Subcommand};
 use metaemu_core::{AudioFormat, create_cpu_from_ram_image, MetaCpu, StopReason};
 use metaemu_core::peripherals::{UsbDevice, UsbHost};
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// Streaming PCM16 WAV sink fed from the emulated audio bus: the headless
 /// counterpart of the SDL host output in metaemu-ui. Samples are drained
@@ -390,6 +390,19 @@ enum Commands {
         #[arg(long)]
         net_verbose: bool,
 
+        /// Write every frame exchanged with the radio to FILE (pcap, Ethernet)
+        #[arg(long = "net-pcap", value_name = "FILE")]
+        net_pcap: Option<PathBuf>,
+
+        /// Raw frame tap ADDR:PORT: length-prefixed Ethernet frames both ways
+        #[arg(long = "net-tap", value_name = "ADDR:PORT")]
+        net_tap: Option<String>,
+
+        /// Do not reach the real Internet: DNS answers the gateway (host
+        /// 127.0.0.1), external connections are dropped
+        #[arg(long = "net-airgap")]
+        net_airgap: bool,
+
         /// Connect the WiFi SDIO port (sd8782) to the host network
         /// (user-mode NAT, same virtual network as --net)
         #[arg(long)]
@@ -521,6 +534,41 @@ enum Commands {
         out: PathBuf,
     },
 
+    /// Boot once, then serve fork-call fuzz requests on stdin for the FS2340
+    CallFs2340 {
+        /// Update file (.isu.bin)
+        #[arg(required_unless_present = "update_image")]
+        update: Option<PathBuf>,
+
+        /// Older way to name the update file
+        #[arg(long, hide = true, conflicts_with = "update")]
+        update_image: Option<PathBuf>,
+
+        /// Full SPI flash dump to use instead of the update's flash contents
+        #[arg(long, value_name = "FILE")]
+        flash_dump: Option<PathBuf>,
+
+        /// Load settings from FILE (read only: the file is not written back)
+        #[arg(long, value_name = "FILE")]
+        flash_state: Option<PathBuf>,
+
+        /// Chain index to load (default 0 = resident application chain)
+        #[arg(long, default_value_t = 0)]
+        chain: usize,
+
+        /// Startup thread (0 = meta_t0, 1 = meta_t1, 2 = both)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
+        thread: u8,
+
+        /// Hardware thread the calls run on (default 1 = main CPU)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=3))]
+        call_thread: u8,
+
+        /// Run the firmware to this instruction count before accepting requests
+        #[arg(long, default_value_t = 0)]
+        at_insn: u64,
+    },
+
     /// Boot the application of an FS2340 update file (the boot loader is skipped)
     RunFs2340 {
         /// Update file (.isu.bin)
@@ -615,6 +663,19 @@ enum Commands {
         #[arg(long)]
         net_verbose: bool,
 
+        /// Write every frame exchanged with the radio to FILE (pcap, Ethernet)
+        #[arg(long = "net-pcap", value_name = "FILE")]
+        net_pcap: Option<PathBuf>,
+
+        /// Raw frame tap ADDR:PORT: length-prefixed Ethernet frames both ways
+        #[arg(long = "net-tap", value_name = "ADDR:PORT")]
+        net_tap: Option<String>,
+
+        /// Do not reach the real Internet: DNS answers the gateway (host
+        /// 127.0.0.1), external connections are dropped
+        #[arg(long = "net-airgap")]
+        net_airgap: bool,
+
         #[command(flatten)]
         gdb: GdbOptions,
     },
@@ -646,7 +707,11 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::ExportGhidra { update, out } => metaemu_core::ghidra_export::export(&UpdateImage::open(&update)?, &out),
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, gdb } => {
+        Commands::CallFs2340 { update, update_image, flash_dump, flash_state, chain, thread, call_thread, at_insn } => {
+            let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
+            run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
+        }
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, gdb } => {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
@@ -657,7 +722,7 @@ fn main() -> anyhow::Result<()> {
             }
             if wifi || !net_fwd.is_empty() {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-                metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })?;
+                metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap.clone(), tap: net_tap.clone(), airgap: net_airgap })?;
             }
             let mut flash_state = flash_state
                 .map(|path| metaemu_core::fs2340_flash::FlashState::open(&cpu, &path)).transpose()?;
@@ -693,12 +758,12 @@ fn main() -> anyhow::Result<()> {
         Commands::RunFlash { flash, max_instr, step, breakpoint, dump_regs, audio_wav, gdb } => {
             run_flash(&flash, max_instr, step, breakpoint, dump_regs, audio_wav, &gdb)
         }
-        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav, gdb } => {
+        Commands::RunFlashRom { flash, max_instr, step, breakpoint, dump_regs, save_flash, net, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, wifi, usb_dir, no_usb, no_wifi, no_eth, hw, autodetect_hw, dump_hw, audio_wav, gdb } => {
             if no_usb { std::env::set_var("METAEMU_NO_USB", "1"); std::env::remove_var("METAEMU_USB_DIR"); }
             let wifi = wifi && !no_wifi;
             let net = if (net || !net_fwd.is_empty()) && !no_eth || wifi {
                 let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-                Some(metaemu_netbridge::NetConfig { forwards, verbose: net_verbose })
+                Some(metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, pcap: net_pcap, tap: net_tap, airgap: net_airgap })
             } else { None };
             run_flash_rom(&flash, max_instr, step, breakpoint, dump_regs, save_flash, net, wifi, usb_dir, hw, autodetect_hw, dump_hw, audio_wav, &gdb)
         }
@@ -733,6 +798,198 @@ fn run_ram(
     let map_str = map_path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
     let cpu = create_cpu_from_ram_image(map_str, &cfg, None)?;
     run_machine(cpu, max_instr, step, breakpoints, dump_regs, gdb, |_| Ok(())).map(|_| ())
+}
+
+// ---------------------------------------------------------------- fork-call harness
+
+/// Scratch RAM of the call harness (not used by the firmware).
+const HARNESS_BASE: u32 = 0x3400_0000;
+const HARNESS_SIZE: u32 = 0x0010_0000;
+/// Default data buffer; arguments can point anywhere in the scratch range.
+const HARNESS_BUF: u32 = 0x3400_1000;
+/// Initial A0StP (the stack grows up into the rest of the scratch range).
+const HARNESS_SP: u32 = 0x3408_0000;
+/// Sentinel return address: not mapped, so reaching it is recognised.
+const HARNESS_RET: u32 = 0xEFF0_0000;
+
+fn parse_hex_u32(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
+fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s == "-" || s.is_empty() { return Some(Vec::new()); }
+    let s = s.trim();
+    if s.len() % 2 != 0 { return None; }
+    let mut v = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        v.push(u8::from_str_radix(&s[i..i + 2], 16).ok()?);
+    }
+    Some(v)
+}
+
+fn fd_write_all(fd: i32, mut data: &[u8]) {
+    while !data.is_empty() {
+        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+        if n <= 0 { break; }
+        data = &data[n as usize..];
+    }
+}
+
+/// Fork one test case. The child gets a copy-on-write copy of the booted
+/// machine, writes the input bytes, sets up the ABI call and runs until the
+/// sentinel return address, a fault or the step limit. The parent is untouched
+/// and can fork the next case from the same state.
+fn harness_fork_case(cpu: &mut MetaCpu, thread: u8, func: u32, args: [u32; 6], max_steps: u64, write_addr: u32, data: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Ok("ERR pipe failed".into());
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe { libc::close(fds[0]); libc::close(fds[1]); }
+        return Ok("ERR fork failed".into());
+    }
+    if pid == 0 {
+        // ---- child ----
+        unsafe { libc::close(fds[0]); }
+        // A firmware parser must not write into the protocol stream.
+        let devnull = unsafe { libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_WRONLY) };
+        if devnull >= 0 { unsafe { libc::dup2(devnull, 1); libc::close(devnull); } }
+        let start = cpu.instruction_count;
+        let mut response;
+        if !data.is_empty() {
+            if let Err(e) = cpu.memory.write_bytes(write_addr, data) {
+                response = format!("FAULT pc={:08x} reason=write_data insns=0 detail={}", cpu.threads[thread as usize].regs.pc, e);
+                fd_write_all(fds[1], response.as_bytes());
+                unsafe { libc::_exit(0); }
+            }
+        }
+        cpu.harness_setup(thread, func, args, HARNESS_SP, HARNESS_RET);
+        let mut status = "TIMEOUT";
+        let mut detail = String::new();
+        let mut pcs = func;
+        for _ in 0..max_steps {
+            let pc = cpu.threads[thread as usize].regs.pc;
+            pcs = pc;
+            if pc == HARNESS_RET { status = "OK"; break; }
+            let r = cpu.step();
+            let npc = cpu.threads[thread as usize].regs.pc;
+            if npc == HARNESS_RET { status = "OK"; pcs = npc; break; }
+            match r {
+                Ok(StopReason::None) => {}
+                Ok(StopReason::InvalidInstruction(v)) => {
+                    let f = cpu.last_fault.clone().unwrap_or_default();
+                    status = "FAULT";
+                    detail = format!("invalid_instruction({:08x}) at pc={:08x} {}", v, f.pc, f.what);
+                    break;
+                }
+                Ok(StopReason::Exception(e)) => { status = "FAULT"; detail = format!("exception {:?}", e); break; }
+                Ok(StopReason::Halt) => { status = "HALT"; break; }
+                Ok(StopReason::Breakpoint) => { status = "BREAKPOINT"; break; }
+                Ok(StopReason::SingleStep) => { status = "STEP"; break; }
+                Err(e) => { status = "ERR"; detail = format!("{}", e); break; }
+            }
+        }
+        let r = &cpu.threads[thread as usize].regs;
+        let insns = cpu.instruction_count.saturating_sub(start);
+        response = format!("{} pc={:08x} insns={} d0re0={:08x} d1re0={:08x} d1rtp={:08x} sp={:08x}", status, pcs, insns, r.d0[0], r.d1[0], r.d1[4], r.a0[0]);
+        if !detail.is_empty() { response.push_str(&format!(" detail={}", detail.replace('\n', " "))); }
+        fd_write_all(fds[1], response.as_bytes());
+        unsafe { libc::close(fds[1]); libc::_exit(0); }
+    }
+    // ---- parent ----
+    unsafe { libc::close(fds[1]); }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 { break; }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > 65536 { break; }
+    }
+    unsafe { libc::close(fds[0]); }
+    let mut st = 0i32;
+    unsafe { libc::waitpid(pid, &mut st, 0); }
+    if out.is_empty() {
+        if libc::WIFSIGNALED(st) {
+            return Ok(format!("CRASH signal={} insns=0", libc::WTERMSIG(st)));
+        }
+        return Ok(format!("CRASH exit={} insns=0", libc::WEXITSTATUS(st)));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn run_call_fs2340(update: UpdateImage, chain: usize, thread: u8, call_thread: u8, flash_dump: Option<&Path>, flash_state: Option<&Path>, at_insn: u64) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump)?;
+    if let Some(path) = flash_state {
+        // Read-only: open() loads the flash image; no save() is ever called.
+        let _state = metaemu_core::fs2340_flash::FlashState::open(&cpu, path)?;
+    }
+    let mut next = 1_000_000u64;
+    while cpu.instruction_count < at_insn {
+        match cpu.step()? {
+            StopReason::None => {}
+            other => { eprintln!("[HARNESS] boot stopped at insn {}: {:?}", cpu.instruction_count, other); break; }
+        }
+        if cpu.instruction_count >= next {
+            next += 1_000_000;
+            eprintln!("[HARNESS] boot insn {} (T1 pc={:08x})", cpu.instruction_count, cpu.threads[1].regs.pc);
+        }
+    }
+    cpu.memory.add_region(metaemu_core::memory::MemRegion::ram(HARNESS_BASE, HARNESS_SIZE, "harness_scratch".into()));
+    eprintln!("[HARNESS] ready at insn {} (T0 pc={:08x}, T1 pc={:08x}); scratch {:08x}+{:x}, buf {:08x}, sp {:08x}",
+        cpu.instruction_count, cpu.threads[0].regs.pc, cpu.threads[1].regs.pc, HARNESS_BASE, HARNESS_SIZE, HARNESS_BUF, HARNESS_SP);
+    println!("READY {} {:08x} {:08x}", cpu.instruction_count, HARNESS_BASE, HARNESS_BUF);
+    let _ = std::io::stdout().flush();
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if line == "Q" { break; }
+        if line == "PING" { println!("PONG"); let _ = std::io::stdout().flush(); continue; }
+        if let Some(rest) = line.strip_prefix("R ") {
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.len() != 2 { println!("ERR usage"); let _ = std::io::stdout().flush(); continue; }
+            let (Some(a), Some(n)) = (parse_hex_u32(p[0]), parse_hex_u32(p[1])) else { println!("ERR bad number"); let _ = std::io::stdout().flush(); continue; };
+            if n > 1_048_576 { println!("ERR too long"); let _ = std::io::stdout().flush(); continue; }
+            let mut v = Vec::with_capacity(n as usize);
+            for i in 0..n { v.push(cpu.memory.read8(a.wrapping_add(i)).unwrap_or(0)); }
+            let hex: String = v.iter().map(|b| format!("{:02x}", b)).collect();
+            println!("DATA {}", hex);
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("C ") {
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.len() != 10 { println!("ERR usage C func a1 a2 a3 a4 a5 a6 max_steps write_addr hexdata"); let _ = std::io::stdout().flush(); continue; }
+            let Some(func) = parse_hex_u32(p[0]) else { println!("ERR func"); let _ = std::io::stdout().flush(); continue; };
+            let mut args = [0u32; 6];
+            let mut bad = false;
+            for i in 0..6 {
+                match parse_hex_u32(p[1 + i]) { Some(v) => args[i] = v, None => { bad = true; break; } }
+            }
+            let Some(max_steps) = p[7].parse::<u64>().ok() else { println!("ERR max_steps"); let _ = std::io::stdout().flush(); continue; };
+            let Some(write_addr) = parse_hex_u32(p[8]) else { println!("ERR write_addr"); let _ = std::io::stdout().flush(); continue; };
+            let Some(data) = parse_hex_bytes(p[9]) else { println!("ERR hexdata"); let _ = std::io::stdout().flush(); continue; };
+            if bad || data.len() > 0x7f000 {
+                println!("ERR bad field");
+                let _ = std::io::stdout().flush();
+                continue;
+            }
+            let resp = harness_fork_case(&mut cpu, call_thread, func, args, max_steps, write_addr, &data)?;
+            println!("{}", resp);
+            let _ = std::io::stdout().flush();
+            continue;
+        }
+        println!("ERR unknown request");
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
 }
 
 /// `on_progress` runs about once per million instructions.
@@ -848,7 +1105,7 @@ fn run_flash(
     // METAEMU_WIFI=1: connect the sd8782 to the user-mode network (as --wifi
     // does for run-flash-rom and metaemu-ui).
     if std::env::var_os("METAEMU_WIFI").is_some() {
-        metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards: Vec::new(), verbose: false })?;
+        metaemu_netbridge::attach_wifi(&cpu, metaemu_netbridge::NetConfig { forwards: Vec::new(), verbose: false, ..Default::default() })?;
     }
 
     for bp in breakpoints {

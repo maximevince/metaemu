@@ -586,6 +586,7 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "libc",
  "log",
  "metaemu-core",
  "metaemu-netbridge",
