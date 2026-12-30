@@ -839,7 +839,7 @@ fn fd_write_all(fd: i32, mut data: &[u8]) {
 /// machine, writes the input bytes, sets up the ABI call and runs until the
 /// sentinel return address, a fault or the step limit. The parent is untouched
 /// and can fork the next case from the same state.
-fn harness_fork_case(cpu: &mut MetaCpu, thread: u8, func: u32, args: [u32; 6], max_steps: u64, write_addr: u32, data: &[u8]) -> anyhow::Result<String> {
+fn harness_fork_case(cpu: &mut MetaCpu, thread: u8, func: u32, args: [u32; 6], max_steps: u64, write_addr: u32, data: &[u8], read: Option<(u32, u32)>) -> anyhow::Result<String> {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
@@ -897,6 +897,12 @@ fn harness_fork_case(cpu: &mut MetaCpu, thread: u8, func: u32, args: [u32; 6], m
         let insns = cpu.instruction_count.saturating_sub(start);
         response = format!("{} pc={:08x} insns={} d0re0={:08x} d1re0={:08x} d1rtp={:08x} sp={:08x}", status, pcs, insns, r.d0[0], r.d1[0], r.d1[4], r.a0[0]);
         if !detail.is_empty() { response.push_str(&format!(" detail={}", detail.replace('\n', " "))); }
+        if let Some((a, n)) = read {
+            let mut v = Vec::with_capacity(n as usize);
+            for i in 0..n { v.push(cpu.memory.read8(a.wrapping_add(i)).unwrap_or(0)); }
+            response.push_str(" mem=");
+            for b in &v { response.push_str(&format!("{:02x}", b)); }
+        }
         fd_write_all(fds[1], response.as_bytes());
         unsafe { libc::close(fds[1]); libc::_exit(0); }
     }
@@ -966,7 +972,7 @@ fn run_call_fs2340(update: UpdateImage, chain: usize, thread: u8, call_thread: u
         }
         if let Some(rest) = line.strip_prefix("C ") {
             let p: Vec<&str> = rest.split_whitespace().collect();
-            if p.len() != 10 { println!("ERR usage C func a1 a2 a3 a4 a5 a6 max_steps write_addr hexdata"); let _ = std::io::stdout().flush(); continue; }
+            if p.len() != 10 && p.len() != 12 { println!("ERR usage C func a1 a2 a3 a4 a5 a6 max_steps write_addr hexdata [read_addr read_len]"); let _ = std::io::stdout().flush(); continue; }
             let Some(func) = parse_hex_u32(p[0]) else { println!("ERR func"); let _ = std::io::stdout().flush(); continue; };
             let mut args = [0u32; 6];
             let mut bad = false;
@@ -981,7 +987,13 @@ fn run_call_fs2340(update: UpdateImage, chain: usize, thread: u8, call_thread: u
                 let _ = std::io::stdout().flush();
                 continue;
             }
-            let resp = harness_fork_case(&mut cpu, call_thread, func, args, max_steps, write_addr, &data)?;
+            let read = if p.len() == 12 {
+                match (parse_hex_u32(p[10]), parse_hex_u32(p[11])) {
+                    (Some(a), Some(n)) if n <= 1_048_576 => Some((a, n)),
+                    _ => { println!("ERR readback"); let _ = std::io::stdout().flush(); continue; }
+                }
+            } else { None };
+            let resp = harness_fork_case(&mut cpu, call_thread, func, args, max_steps, write_addr, &data, read)?;
             println!("{}", resp);
             let _ = std::io::stdout().flush();
             continue;
