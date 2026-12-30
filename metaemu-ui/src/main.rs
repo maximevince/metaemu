@@ -1146,6 +1146,9 @@ fn main() -> anyhow::Result<()> {
     let mut net = false;
     let mut net_verbose = false;
     let mut net_fwd: Vec<String> = Vec::new();
+    let mut net_redirect: Vec<(u16, u16)> = Vec::new();
+    let mut net_airgap = false;
+    let mut flash_readonly = false;
     let mut wifi = false;
     let mut no_usb = false;
     let mut no_wifi = false;
@@ -1204,6 +1207,15 @@ fn main() -> anyhow::Result<()> {
         } else if a == "--net-fwd" {
             net = true;
             match it.next() { Some(r) => net_fwd.push(r.clone()), None => anyhow::bail!("--net-fwd needs a rule") }
+        } else if a == "--net-redirect" {
+            net = true;
+            let Some(r) = it.next() else { anyhow::bail!("--net-redirect needs GUEST:HOST") };
+            let (guest, host) = r.split_once(':').ok_or_else(|| anyhow::anyhow!("--net-redirect needs GUEST:HOST"))?;
+            net_redirect.push((guest.parse()?, host.parse()?));
+        } else if a == "--net-airgap" {
+            net_airgap = true;
+        } else if a == "--flash-readonly" {
+            flash_readonly = true;
         } else if a == "--dfu-strap" {
             // Emulator shortcut: boot image A directly via the boot straps.
             std::env::set_var("METAEMU_BOOT_IMAGE", "A");
@@ -1244,6 +1256,10 @@ fn main() -> anyhow::Result<()> {
         let st100s = update.product.ends_with("-0082");
         let skin = if no_skin || !st100s { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
         let mut app = EmulatorApp::new_fs2340(&update, 4, skin)?;
+        if flash_readonly {
+            let mut st = lock_emu(&app.emu);
+            metaemu_core::fs2340::set_flash_readonly(&mut st.cpu, true)?;
+        }
         if let Some(folder) = std::env::var_os("METAEMU_USB_DIR").filter(|_| !no_usb) {
             metaemu_core::fs2340::attach_usb_folder(&lock_emu(&app.emu).cpu, std::path::Path::new(&folder))?;
         }
@@ -1255,7 +1271,9 @@ fn main() -> anyhow::Result<()> {
         app.image_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if wifi && !no_wifi {
             let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
-            metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
+            metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig {
+                forwards, verbose: net_verbose, airgap: net_airgap, redirects: net_redirect.clone(), ..Default::default()
+            })?;
         }
         let res = app.run();
         app.emu.quit.store(true, Ordering::Release);
@@ -1436,13 +1454,21 @@ fn main() -> anyhow::Result<()> {
     app.canvas.window_mut().set_title(&window_title(product.as_deref()))?;
     app.if_text = if_text;
     app.image_name = image_name;
+    if flash_readonly {
+        let mut st = lock_emu(&app.emu);
+        let _ = metaemu_core::fs2340::set_flash_readonly(&mut st.cpu, true);
+    }
     if net {
         let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
         let st = lock_emu(&app.emu);
         if wifi {
-            metaemu_netbridge::attach_wifi(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
+            metaemu_netbridge::attach_wifi(&st.cpu, metaemu_netbridge::NetConfig {
+                forwards, verbose: net_verbose, airgap: net_airgap, redirects: net_redirect.clone(), ..Default::default()
+            })?;
         } else {
-            metaemu_netbridge::attach(&st.cpu, metaemu_netbridge::NetConfig { forwards, verbose: net_verbose, ..Default::default() })?;
+            metaemu_netbridge::attach(&st.cpu, metaemu_netbridge::NetConfig {
+                forwards, verbose: net_verbose, airgap: net_airgap, redirects: net_redirect, ..Default::default()
+            })?;
         }
     }
     let res = app.run();
@@ -1685,6 +1711,9 @@ USAGE
 
   <update.isu.bin>  an FS2340 (Venice X) update is recognised and started directly.
   --flash-state <file>  FS2340: keep the flash (settings) in this file
+  --flash-readonly  make the FS2340 flash chip read-only (ignore erase/program)
+  --net-redirect G:H  map guest gateway port G to host 127.0.0.1:H (repeatable)
+  --net-airgap  answer DNS with the gateway and drop other destinations
                 between runs. Delete it for a factory reset.
 
 OPTIONS
