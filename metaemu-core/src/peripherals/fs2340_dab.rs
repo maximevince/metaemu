@@ -9,7 +9,7 @@
 //! hardware (`fs2340_fec`); everything after it is firmware.
 //!
 //! The samples come from recordings, one per channel, or live from an RTL-SDR
-//! stick (`sdr`), instead of the tuner, mixer and resampler. What the firmware
+//! stick (`signals`), instead of the tuner, mixer and resampler. What the firmware
 //! writes to those still counts: the signal is shifted by the difference between its centre and the tuned
 //! frequency and read at the rate of the resampler. So the firmware's own
 //! frequency, timing and rate control loops close over this file.
@@ -18,14 +18,7 @@
 //! spectrum value, who aligns the symbol grid within a symbol (`align`), and
 //! the format of the soft bits (`write_soft_bit`).
 
-use super::sdr::Sdr;
-use anyhow::{bail, Context, Result};
-use std::f64::consts::TAU;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-
-pub(crate) const SAMPLE_RATE: f64 = 2_048_000.0;
+use super::signals::{Complex, Service, Signals, SAMPLE_RATE};
 
 /// Useful part of a symbol, and the FFT size.
 const USEFUL: usize = 2048;
@@ -39,35 +32,6 @@ const CARRIERS: usize = 1536;
 pub(crate) const SOFT_BITS: usize = 2 * CARRIERS;
 /// The FFT window begins this many samples inside the guard interval.
 const MARGIN: usize = 126;
-
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Complex { pub(crate) re: f32, pub(crate) im: f32 }
-
-impl Complex {
-    fn turn(turns: f64) -> Self {
-        let (im, re) = (turns * TAU).sin_cos();
-        Self { re: re as f32, im: im as f32 }
-    }
-    fn conj(self) -> Self { Self { re: self.re, im: -self.im } }
-    fn power(self) -> f32 { self.re * self.re + self.im * self.im }
-    /// Phase in turns, -0.5 to 0.5.
-    fn turns(self) -> f64 { f64::from(self.im).atan2(f64::from(self.re)) / TAU }
-}
-impl std::ops::Mul for Complex {
-    type Output = Self;
-    fn mul(self, o: Self) -> Self { Self { re: self.re * o.re - self.im * o.im, im: self.re * o.im + self.im * o.re } }
-}
-impl std::ops::Add for Complex {
-    type Output = Self;
-    fn add(self, o: Self) -> Self { Self { re: self.re + o.re, im: self.im + o.im } }
-}
-impl std::ops::Sub for Complex {
-    type Output = Self;
-    fn sub(self, o: Self) -> Self { Self { re: self.re - o.re, im: self.im - o.im } }
-}
-impl std::iter::Sum for Complex {
-    fn sum<I: Iterator<Item = Self>>(items: I) -> Self { items.fold(Self::default(), |a, b| a + b) }
-}
 
 /// Fourier transform in place, exp(-j 2 pi k n / N) (radix 2).
 pub(crate) fn fft(data: &mut [Complex; USEFUL]) {
@@ -135,49 +99,6 @@ fn quarter(value: Complex, turns: u8) -> Complex {
     }
 }
 
-/// One recording: unsigned 8-bit I and Q pairs at 2.048 Msps, as from rtl_sdr.
-/// It repeats without end.
-pub(crate) struct Recording { centre_hz: f64, file: File, samples: u64 }
-
-impl Recording {
-    /// `[FREQ_KHZ=]FILE`. Without a frequency the name must hold one, as in
-    /// `12A-223936kHz-2048k.cu8`.
-    pub(crate) fn open(spec: &str) -> Result<Self> {
-        let (khz, path) = match spec.split_once('=') {
-            Some((khz, path)) if khz.parse::<u32>().is_ok() => (khz.parse::<u32>().ok(), PathBuf::from(path)),
-            _ => (khz_in_name(Path::new(spec)), PathBuf::from(spec)),
-        };
-        let khz = khz.with_context(|| format!("no channel frequency for {}: use FREQ_KHZ=FILE", path.display()))?;
-        let file = File::open(&path).with_context(|| format!("DAB recording {}", path.display()))?;
-        let samples = file.metadata()?.len() / 2;
-        if samples < 2 * FRAME as u64 { bail!("DAB recording {} is shorter than two frames", path.display()); }
-        Ok(Self { centre_hz: f64::from(khz) * 1000.0, file, samples })
-    }
-
-    /// `count` samples from position `first` on.
-    fn read(&mut self, first: i64, count: usize) -> Vec<Complex> {
-        let mut bytes = vec![0; 2 * count];
-        let mut done = 0;
-        while done < count {
-            let at = (first + done as i64).rem_euclid(self.samples as i64) as u64;
-            let part = (count - done).min((self.samples - at) as usize);
-            let target = &mut bytes[2 * done..2 * (done + part)];
-            if let Err(e) = self.file.seek(SeekFrom::Start(2 * at)).and_then(|_| self.file.read_exact(target)) {
-                log::warn!("DAB recording: {e}");
-                target.fill(128);
-            }
-            done += part;
-        }
-        bytes.chunks_exact(2).map(|s| Complex { re: f32::from(s[0]) - 127.5, im: f32::from(s[1]) - 127.5 }).collect()
-    }
-}
-
-fn khz_in_name(path: &Path) -> Option<u32> {
-    let name = path.file_name()?.to_str()?;
-    let digits = &name[..name.find("kHz")?];
-    digits[digits.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1)..].parse().ok()
-}
-
 /// What the firmware has set in the tuner and the signal conditioner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tuning {
@@ -194,22 +115,14 @@ pub(crate) struct Symbol {
     pub(crate) soft: Option<Box<[i8; SOFT_BITS]>>,
 }
 
-/// Where the samples of the tuned channel come from.
-#[derive(Clone, Copy, PartialEq)]
-enum Source { Recording(usize), Live }
-
 /// Channels are at most this far from the frequency tuned to; neighbours are
-/// 1.7 MHz apart.
-const NEAR_HZ: f64 = 600_000.0;
-/// Band III, with room for the offset of the tuner.
-const BAND_HZ: std::ops::RangeInclusive<f64> = 174e6..=240e6;
+/// 1.7 MHz apart. Band III, with room for the offset of the tuner.
+const DAB: Service = Service { near_hz: 600_000.0, band_hz: 174e6..=240e6, ahead_hz: 0.0 };
 
 /// The receiver: a window that moves over the signal of the tuned channel.
 #[derive(Default)]
 pub(crate) struct Receiver {
-    recordings: Vec<Recording>,
-    live: Option<Sdr>,
-    current: Option<Source>,
+    pub(crate) signals: Signals,
     /// Start of the next FFT window in the signal, and its symbol.
     window: f64,
     index: usize,
@@ -221,77 +134,23 @@ pub(crate) struct Receiver {
 }
 
 impl Receiver {
-    pub(crate) fn add(&mut self, recording: Recording) { self.recordings.push(recording); }
-
-    /// Receive live what no recording holds.
-    pub(crate) fn set_live(&mut self, sdr: Sdr) { self.live = Some(sdr); }
-
-    /// Take the signals of the receiver before a reset.
-    pub(crate) fn keep_signals(&mut self, old: &mut Self) {
-        self.recordings = std::mem::take(&mut old.recordings);
-        self.live = old.live.take();
-    }
-
     /// Follow the tuner. False if there is no signal of the tuned channel. The
     /// stick moves to another channel only if `retune`: between two commands
     /// the firmware may have written half of the tuner registers.
     pub(crate) fn tune(&mut self, tuning: Tuning, retune: bool) -> bool {
-        let near = |hz: f64| (hz - tuning.hz).abs() < NEAR_HZ;
-        let near = self.recordings.iter().position(|r| near(r.centre_hz)).map(Source::Recording).or_else(|| {
-            let sdr = self.live.as_mut().filter(|sdr| BAND_HZ.contains(&tuning.hz) && !sdr.ended())?;
-            if !near(sdr.centre_hz()) {
-                if !retune { return None; }
-                sdr.set_frequency(tuning.hz);
-            }
-            Some(Source::Live)
-        });
-        if near != self.current { self.previous = None; }
-        self.current = near;
-        near.is_some()
+        let (found, changed) = self.signals.tune(tuning.hz, retune, &DAB);
+        if changed { self.previous = None; }
+        found
     }
 
-    /// A search begins at `now_us`; nothing earlier will be asked for.
-    pub(crate) fn begin(&mut self, now_us: u64) {
-        if let (Some(Source::Live), Some(sdr)) = (self.current, &mut self.live) { sdr.anchor(Self::position(now_us) as i64); }
-    }
-
-    fn position(now_us: u64) -> f64 { now_us as f64 * (SAMPLE_RATE / 1e6) }
-
-    /// Turns of the frequency shift per sample.
-    fn shift(&self, tuning: Tuning) -> f64 {
-        let centre = match self.current {
-            Some(Source::Recording(r)) => self.recordings[r].centre_hz,
-            Some(Source::Live) => self.live.as_ref().map_or(tuning.hz, Sdr::centre_hz),
-            None => return 0.0,
-        };
-        (centre - tuning.hz) / SAMPLE_RATE
-    }
-
-    /// `count` samples from `first` on, shifted to the tuned frequency with
-    /// `phase` turns at position `origin`.
     fn samples(&mut self, first: i64, count: usize, tuning: Tuning, origin: f64, phase: f64) -> Vec<Complex> {
-        let shift = self.shift(tuning);
-        let mut samples = match (self.current, &mut self.live) {
-            (Some(Source::Recording(r)), _) => self.recordings[r].read(first, count),
-            (Some(Source::Live), Some(sdr)) => sdr.read(first, count, FRAME),
-            _ => return vec![Complex::default(); count],
-        };
-        // The oscillator steps by rotation and is set anew every 256 samples.
-        let step = Complex::turn(shift);
-        for (block, samples) in samples.chunks_mut(256).enumerate() {
-            let mut oscillator = Complex::turn((phase + shift * (first as f64 + 256.0 * block as f64 - origin)).fract());
-            for sample in samples {
-                *sample = *sample * oscillator;
-                oscillator = oscillator * step;
-            }
-        }
-        samples
+        self.signals.read(first, count, tuning.hz, origin, phase, FRAME)
     }
 
     /// Guard interval correlation of the frame before `now_us` for a symbol of
     /// `useful` + `guard` samples: 0 to 1.
     pub(crate) fn guard_correlation(&mut self, now_us: u64, useful: usize, guard: usize, tuning: Tuning) -> f64 {
-        let first = Self::position(now_us) as i64 - (FRAME + useful) as i64;
+        let first = Signals::position(now_us) as i64 - (FRAME + useful) as i64;
         let x = self.samples(first, FRAME + useful, tuning, first as f64, 0.0);
         fold(&x, useful, guard).1
     }
@@ -299,7 +158,7 @@ impl Receiver {
     /// Largest share of one FFT bin in the received power, and its carrier.
     pub(crate) fn strongest_bin(&mut self, now_us: u64, tuning: Tuning) -> (f64, i32) {
         const BLOCKS: usize = 16;
-        let first = Self::position(now_us) as i64 - (BLOCKS * USEFUL) as i64;
+        let first = Signals::position(now_us) as i64 - (BLOCKS * USEFUL) as i64;
         let x = self.samples(first, BLOCKS * USEFUL, tuning, first as f64, 0.0);
         let mut power = vec![0.0; USEFUL];
         for block in x.chunks_exact(USEFUL) {
@@ -314,7 +173,7 @@ impl Receiver {
 
     /// Start counting symbols at `now_us`, at any point of the frame.
     pub(crate) fn start_grid(&mut self, now_us: u64) {
-        (self.window, self.index, self.previous) = (Self::position(now_us), 0, None);
+        (self.window, self.index, self.previous) = (Signals::position(now_us), 0, None);
     }
 
     /// Find the frame in the signal before `now_us`. The firmware moves its
@@ -323,7 +182,7 @@ impl Receiver {
     /// by what remains, less than a symbol.
     pub(crate) fn align(&mut self, now_us: u64, tuning: Tuning, constant: impl Fn(usize) -> usize) -> usize {
         let count = FRAME + NULL_SYMBOL + 2 * SYMBOL;
-        let first = Self::position(now_us) as i64 - count as i64;
+        let first = Signals::position(now_us) as i64 - count as i64;
         let x = self.samples(first, count, tuning, first as f64, 0.0);
         let energy: Vec<f64> = std::iter::once(0.0).chain(x.iter().scan(0.0, |sum, x| { *sum += f64::from(x.power()); Some(*sum) })).collect();
         let null = (0..FRAME).min_by(|&a, &b| {
@@ -409,7 +268,7 @@ impl Receiver {
         }
         let last = index == SYMBOLS - 1;
         let advance = if last { frame_end } else { SYMBOL } as f64 * tuning.step;
-        self.phase = (self.phase + self.shift(tuning) * advance).fract();
+        self.phase = (self.phase + self.signals.shift(tuning.hz) * advance).fract();
         self.window += advance;
         self.index = if last { 0 } else { index + 1 };
         Symbol { index, soft }
@@ -517,12 +376,6 @@ mod tests {
         assert_eq!(carriers, (-768..=768).filter(|&k| k != 0).collect::<Vec<_>>());
     }
 
-    #[test]
-    fn frequency_comes_from_the_file_name() {
-        assert_eq!(khz_in_name(Path::new("/x/12A-223936kHz-2048k.cu8")), Some(223_936));
-        assert_eq!(khz_in_name(Path::new("recording.cu8")), None);
-    }
-
     /// One transmission frame with random bits, and those bits per symbol.
     fn frame(noise: &mut Noise) -> (Vec<Complex>, Vec<Vec<bool>>) {
         let mut out = vec![Complex::default(); NULL_SYMBOL];
@@ -562,11 +415,11 @@ mod tests {
         }
         let path = std::env::temp_dir().join(format!("metaemu-dab-{}-200000kHz.cu8", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let recording = Recording::open(path.to_str().unwrap());
+        let recording = super::super::signals::Recording::open(path.to_str().unwrap());
         // The open file outlives its name.
         std::fs::remove_file(&path).unwrap();
         let mut receiver = Receiver::default();
-        receiver.add(recording.unwrap());
+        receiver.signals.add(recording.unwrap());
 
         assert!(!receiver.tune(Tuning { hz: 201.712e6, step: 1.0 }, true));
         let mut tuning = Tuning { hz: 200e6, step: 1.0 };

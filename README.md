@@ -99,8 +99,8 @@ the emulator loads the application from the update file directly.
 | Internet radio | works |
 | Podcasts | works |
 | MP3 files from a USB stick (a host folder) | works |
-| DAB+ | station scan, text, pictures and sound work in real time, live from an RTL-SDR stick (`--sdr`) or from an I/Q recording (`--dab-iq`) |
-| FM | opens its screen, no reception |
+| DAB+ | station scan, text, pictures and sound work in real time, live from an RTL-SDR stick (`--sdr`) or from an I/Q recording (`--radio-iq`) |
+| FM | stereo sound, station search, RDS names and text, from the same sources |
 | Spotify Connect | not tested |
 | Bluetooth | simulated controller and phone only, the host's adapter is not used |
 | Restart, factory reset from the menu, watchdog | works; the USB recovery mode of the boot loader is not emulated |
@@ -131,11 +131,12 @@ metaemu-cli --realtime run-fs2340 <file.isu.bin> \
   invented MAC address.
 - Wait until Wi-Fi is connected before opening Internet radio, about 20 seconds
   after the start.
-- `--dab-iq FILE` is what the DAB receiver hears: unsigned 8-bit I/Q at 2.048 Msps, as
+- `--radio-iq FILE` is what the DAB and FM receiver hears: unsigned 8-bit I/Q at 2.048 Msps, as
   from `rtl_sdr -f 223936000 -s 2048000 12A-223936kHz.cu8`. It can be given once per
-  channel. The receiver's coprocessor code is replaced natively; the rest, sound
-  decoding included, is the firmware.
-- `--sdr` receives DAB live with an RTL-SDR stick. It starts `rtl_tcp` from the
+  DAB channel; for FM one recording holds the stations up to 800 kHz from its centre.
+  The receiver's coprocessor code is replaced natively; the rest, sound decoding
+  included, is the firmware.
+- `--sdr` receives DAB and FM live with an RTL-SDR stick. It starts `rtl_tcp` from the
   rtl-sdr package, and the stick follows the channel the radio tunes to, during a
   station scan too. `--sdr=HOST:PORT` uses an `rtl_tcp` that runs elsewhere.
   `--sdr-gain DB` sets the gain (automatic by default); try 30 to 40 where strong

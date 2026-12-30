@@ -6,7 +6,7 @@
 //! sample. From then on a reader ahead of the stick waits for it, and one that
 //! falls too far behind skips whole periods of the signal.
 
-use super::fs2340_dab::Complex;
+use super::signals::Complex;
 use anyhow::{bail, Context, Result};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};

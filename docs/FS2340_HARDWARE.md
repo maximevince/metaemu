@@ -38,7 +38,7 @@ of the controller at 0x04820000.
 | Radio memory (GRAM) | 0x37000000, 0xe2880000 | - | modelled, with its item formats |
 | DAB/FM tuner | 0x02017000-0x0201733c | - | registers only; the channel can be read from them |
 | DAB/FM signal conditioning processor (SCP) | 0x02041000 | 9 (raw) | gain control interrupt; its mixer and resampler settings are applied to the recording |
-| DAB/FM modulation coprocessor (MCP) | 0x02001000 | 8 (raw) | its DAB code is replaced natively; no FM |
+| DAB/FM modulation coprocessor (MCP) | 0x02001000 | 8 (raw) | its DAB and FM code is replaced natively |
 | DAB sample pipelines | 0x02006000, 0x02054200-0x02055a08, 0x0207f000 | 36 (raw) | those of the two error correctors |
 | Convolutional decoder (Viterbi) | 0x02048000 | pipeline 4 | modelled |
 | Reed-Solomon decoder | 0x0204c000-0x0204d97c | pipeline 1 | modelled for the DAB+ code |
@@ -198,9 +198,10 @@ Register values below were read from the running firmware, tuned to channel 5A.
 **What the model does.** Without a recording, `fs2340_radio.rs` answers the MCP
 commands of the DAB code as if the antenna received nothing. The full scan
 visits channels 5A to 13F, reports "Keine Station gefunden" after about 83 s of
-emulated time and opens the DAB menu. FM opens its screen at 87.50 MHz.
+emulated time and opens the DAB menu. An FM search goes through the band once and
+ends where it began.
 
-With a signal the DAB receiver works through to the loudspeaker. A
+With a signal both receivers work through to the loudspeaker. For DAB, a
 recording or an RTL-SDR stick takes the place of the tuner, mixer and resampler, and
 `fs2340_dab.rs` that of the code in the MCP. `fs2340_fec.rs` models the two error
 correctors, which are hardware. Everything else is firmware: tuning, the control
@@ -209,12 +210,13 @@ HE-AAC decoder, text and pictures.
 
 ### Receiving a recording
 
-    metaemu-cli run-fs2340 ... --dab-iq 223936=12A.cu8
+    metaemu-cli run-fs2340 ... --radio-iq 223936=12A.cu8
 
-`--dab-iq [FREQ_KHZ=]FILE` may be given once per channel. The file holds
+`--radio-iq [FREQ_KHZ=]FILE` (or `--dab-iq`, its older name) may be given once per
+channel, for DAB and FM. The file holds
 unsigned 8-bit I and Q pairs at 2.048 Msps, as `rtl_sdr -s 2048000` writes them.
 Without FREQ_KHZ the frequency is taken from a file name such as
-`12A-223936kHz-2048k.cu8`. `METAEMU_DAB_IQ` does the same for metaemu-ui, with
+`12A-223936kHz-2048k.cu8`. `METAEMU_RADIO_IQ` does the same for metaemu-ui, with
 commas between recordings. Channels without a recording have no signal.
 
 The recording repeats without end. At the seam the receiver loses the frame and
@@ -226,7 +228,7 @@ finds it again; the sound stops for one to two seconds.
 
 `--sdr` (`METAEMU_SDR`, `METAEMU_SDR_GAIN`) receives with an RTL-SDR stick through
 `rtl_tcp`, which it starts itself unless an address is given (`sdr.rs`). The stick
-moves to another channel when the firmware sends a DAB command there; the small
+moves to another DAB channel when the firmware sends a command there; the small
 corrections of the frequency loop are done in the mixer model. Every search ties
 the emulated time to the sample 0.2 s before the newest one. An emulator that is
 ahead waits for samples. One that is more than 3.8 s behind skips whole
@@ -432,8 +434,64 @@ The recording is not part of the repository. The tests make their own signals:
 an OFDM frame with frequency offset and noise for the receiver, encoded blocks for
 the two decoders.
 
-Not done: FM, DAB modes II to IV (only recognised as absent), the older MP2
+Not done: DAB modes II to IV (only recognised as absent), the older MP2
 audio, conditional access.
+
+### FM
+
+Overlay 6 receives FM with another MCP program of 1286 instructions, which
+`fs2340_fm.rs` replaces natively. Station search, soft mute, the stereo switch,
+RDS and the signal display are firmware. The map registers are 0xb800 and 0x44b800;
+the first one tells the model which program runs.
+
+The mixer moves the station from 175 kHz below the oscillator to 0 Hz. In FM its
+value means half of what the DAB formula gives, so the channel is LO + mixer / 2.
+Checked at every step of a search from 87.50 to 101.40 MHz.
+
+There is no mailbox. The CPU and the MCP exchange records through four queues
+(b703e87c, b703e728) and interrupt bit 29. Five items describe a queue: first data
+item, items per record, position of the MCP, position of the CPU, size. It is empty
+when both positions are equal, so it holds one record less than its size.
+
+| Queue | Record | Direction | Content |
+|---|---|---|---|
+| 0x1c60 | 50 items | to the MCP | flags (8 = stereo), item of the next sound buffer or -1, filter settings |
+| 0x1d00 | 34 items | to the CPU | one per 10 ms, see below |
+| 0x1d6b | 9 items | to the CPU | an unknown item, then 8 RDS bits in bit 22, after differential decoding |
+| 0x1d8b | 2 items | to the CPU | pilot and state again; not used by the model |
+
+| Status item | Meaning |
+|---|---|
+| 1 | item of the finished sound buffer, -1 for none |
+| 3 | level of the pilot tone. Times 1024 and divided by the digital gain: stereo above 300000, mono below 100000 (b703a400) |
+| 4, 6 | quality: item 4 above 14800 for stereo; the other limits belong to criteria that the search does not enable |
+| 8 | state: 3 = station received. Anything else keeps the soft mute closed (b703a864, b703a930) |
+| 13-22 | frequency offset: the sum of the ten divided by 243 is in Hz |
+| 23-32 | noise |
+
+A sound buffer has 480 stereo samples at 48 kHz, 24 bits, left first. The firmware
+multiplies them by 3 and sends them through the low pass of the soft mute
+(b703359c, b703114c).
+
+A search steps by 50 kHz and takes about 33 records per step. It stops where the
+frequency offset is below 27 kHz and the signal strength above -74 dBm. The strength
+comes from SCP register +0x58, the power behind the channel filter, and the
+gains (b7037a40, b7034374). Stereo needs about -63 dBm.
+
+Inferred from these limits, not known: the scale of the measurements. The model
+reports the power of the carrier alone, estimated from how much the envelope varies,
+and none if noise prevails. The strength shown therefore depends on the gain of
+the stick and is no real level.
+
+One recording holds all stations up to 800 kHz from its centre. The stick stays
+where it is while stations are that close, and otherwise moves 500 kHz ahead of the
+search. Each move costs about 0.4 s, in which the emulation waits.
+
+Checked with a 45 s recording of three stations: the sound that leaves the firmware
+has a correlation above 0.998 with an independent demodulator in both channels, and
+above 0.999 in the difference of the channels. Station names and radio text appear.
+Live, a search stopped at five stations in a row, each a carrier that a
+separate measurement shows too. The tests make their own station with stereo and RDS.
 
 `dabfm.rs` answers commands of a separate tuner module and does not help.
 
@@ -463,7 +521,7 @@ timer was found.
 The image holds six chains. Chain 0 is resident; chains 1-5 are the overlays
 meta_oly1, 2, 4, 5 and 6. They run in the radio memory. Thread 1 loads them from
 the update image in flash (b2002328, b20023ec): 1 and 2 at 0x37000000, 4, 5 and 6
-at 0x37018798. DAB loads 1, 4 and then 5; 6 is likely FM.
+at 0x37018798. DAB loads 1, 4 and then 5; FM uses 6.
 
 The loader finds the index of compressed blocks ("enco") through the word at
 flash offset 8. That area belongs to the boot loader and is not part of the

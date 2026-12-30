@@ -12,8 +12,10 @@
 //!
 //! Inferred: the order of the events of one command, and the time they take.
 
-use super::fs2340_dab::{Receiver, Recording, Tuning, SAMPLE_RATE, SOFT_BITS};
+use super::fs2340_dab::{Receiver, Tuning, SOFT_BITS};
+use super::fs2340_fm::{self as fm, Demodulator, Heard};
 use super::sdr::Sdr;
+use super::signals::{Recording, Signals, SAMPLE_RATE};
 use super::{Peripheral, SystemIrqController};
 use crate::memory::{Memory, GRAM_BASE, GRAM_SIZE};
 use std::any::Any;
@@ -142,6 +144,52 @@ const RATIO: usize = 0x120 / 4;
 /// Symbol number of the frame timer.
 const SYMBOL_COUNT: usize = 0x16c / 4;
 
+// The FM program has its data items elsewhere, which tells it from the DAB one.
+const FM_ITEMS: u32 = 0xb800;
+/// Queues between the FM program and the CPU, each five items: first data item,
+/// items per record, the MCP's position, the CPU's position, size of the queue.
+const FM_STATUS: u32 = 0x1d00;
+const FM_RDS: u32 = 0x1d6b;
+const FM_CONTROL: u32 = 0x1c60;
+const FM_CONTROL_ITEMS: u32 = 50;
+/// Bit 3 of the first control item: stereo.
+const FM_STEREO: i32 = 8;
+/// RDS bits come eight at a time, in this bit of an item each.
+const FM_RDS_BIT: i32 = 1 << 22;
+/// SCP: digital gain and its exponent, power before and behind the channel
+/// filter, end of their measurement.
+const DIGITAL_GAIN: usize = 0x078 / 4;
+const DIGITAL_SHIFT: usize = 0x23c / 4;
+const POWER_ALL: usize = 0x054 / 4;
+const POWER_CHANNEL: usize = 0x058 / 4;
+const POWER_MEASURED: u32 = 1 << 27;
+
+/// Scale of the values given to the firmware. It multiplies the sound by 3
+/// (e28a0bd0), so the largest deviation must stay below a third. The pilot tone
+/// is judged against the gain (b703a400), the frequency offset in units of
+/// 1 Hz * 243 / 10 (b703a224). The others put a good station in the middle of
+/// what the firmware accepts.
+const FM_LEVEL: f32 = 0.25 * 8_388_607.0;
+const FM_PILOT: f32 = 2.3;
+const FM_QUALITY: f32 = 156_250.0;
+const FM_CARRIER: i32 = 11_719;
+const FM_OFFSET: f32 = 24.3;
+const FM_NOISE: f32 = 100_000.0;
+const FM_POWER: f32 = 67_108_864.0;
+/// State of the reception: a station is received or not.
+const FM_LOCKED: i32 = 3;
+const FM_UNLOCKED: i32 = 1;
+
+/// The FM program at work.
+struct FmProgram {
+    /// End of the current block of sound.
+    due: u64,
+    hz: f64,
+    receiving: bool,
+    demodulator: Demodulator,
+    bits: Vec<bool>,
+}
+
 /// What the replacement of the MCP code works on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Task { #[default] Idle, FindNull(u64), Spectrum(u64), FindFrame(u64), FindCarriers, Receive }
@@ -168,6 +216,7 @@ struct Radio {
     /// Events under way: due time, code, value.
     events: VecDeque<(u64, u32, u32)>,
     gain_due: Option<u64>,
+    fm: Option<FmProgram>,
     irq: Arc<Mutex<SystemIrqController>>,
 }
 
@@ -230,17 +279,34 @@ impl Radio {
         }
     }
 
-    /// Receive frequency and rate from the registers (docs, "DAB and FM").
-    fn tuning(&self, memory: &Memory) -> Tuning {
+    /// Frequencies of the oscillator, of the mixer and of the clock of the
+    /// signal path from the registers (docs, "DAB and FM").
+    fn oscillator(&self, memory: &Memory) -> (f64, f64, f64) {
         let (vco, divider) = (memory.read32(VCO).unwrap_or(0), memory.read32(LO_DIVIDER).unwrap_or(0) & 0x7ff);
         let reference = CRYSTAL_HZ / f64::from((vco >> 28 & 3) + 1);
         let vco = reference * (f64::from(128 + (vco & 0x7f)) + f64::from(vco >> 8 & 0x3_ffff) / f64::from(1 << 18));
         let clock = vco / 320.0;
-        // Bits 31:29 of the first register and, signed, bits 31:8 of the second.
-        let parts = |register: usize| i64::from(self.scp[register] >> 29) * (1 << 23) + i64::from(self.scp[register + 1] as i32 >> 8);
-        let mixer = ((parts(MIXER) << 38) >> 38) as f64 / f64::from(1 << 26) * clock;
-        let ratio = parts(RATIO) as f64 / f64::from(1 << 24);
-        Tuning { hz: vco / f64::from(divider.max(1)) + mixer, step: SAMPLE_RATE * 6.0 * ratio / clock }
+        let mixer = ((self.parts(MIXER) << 38) >> 38) as f64 / f64::from(1 << 26) * clock;
+        (vco / f64::from(divider.max(1)), mixer, clock)
+    }
+
+    /// Bits 31:29 of the first register and, signed, bits 31:8 of the second.
+    fn parts(&self, register: usize) -> i64 {
+        i64::from(self.scp[register] >> 29) * (1 << 23) + i64::from(self.scp[register + 1] as i32 >> 8)
+    }
+
+    /// Receive frequency and rate for DAB.
+    fn tuning(&self, memory: &Memory) -> Tuning {
+        let (oscillator, mixer, clock) = self.oscillator(memory);
+        let ratio = self.parts(RATIO) as f64 / f64::from(1 << 24);
+        Tuning { hz: oscillator + mixer, step: SAMPLE_RATE * 6.0 * ratio / clock }
+    }
+
+    /// Receive frequency for FM. The mixer moves the signal by 175 kHz, half of
+    /// what the same value means for DAB.
+    fn fm_hz(&self, memory: &Memory) -> f64 {
+        let (oscillator, mixer, _) = self.oscillator(memory);
+        oscillator + mixer / 2.0
     }
 
     fn get(&self, memory: &Memory, item: u32) -> i32 { memory.read32(self.item(item)).unwrap_or(0) as i32 }
@@ -255,7 +321,7 @@ impl Radio {
             (reception.task, reception.timed) = (Task::Idle, false);
             return false;
         }
-        if matches!(command, FIND_NULL_SYMBOL | MEASURE_SPECTRUM | FIND_FRAME) { reception.receiver.begin(now); }
+        if matches!(command, FIND_NULL_SYMBOL | MEASURE_SPECTRUM | FIND_FRAME) { reception.receiver.signals.begin(now); }
         let task = match command {
             FIND_NULL_SYMBOL => Task::FindNull(now + FRAME_US),
             MEASURE_SPECTRUM => Task::Spectrum(now + SPECTRUM_US),
@@ -426,6 +492,117 @@ impl Radio {
         Ok(())
     }
 
+    /// Take the next record of a queue the CPU fills.
+    fn queue_take(&mut self, memory: &mut Memory, queue: u32) -> anyhow::Result<Option<Vec<i32>>> {
+        let [data, count, position, end, size] = [0, 1, 2, 3, 4].map(|i| self.get(memory, queue + i));
+        if position == end || !(0..size).contains(&position) { return Ok(None); }
+        let record = (0..count as u32).map(|i| self.get(memory, (data + position) as u32 + i) << 8 >> 8).collect();
+        self.put(memory, queue + 2, (position + count) % size)?;
+        Ok(Some(record))
+    }
+
+    /// Add a record to a queue the CPU empties. False if it is full.
+    fn queue_add(&mut self, memory: &mut Memory, queue: u32, record: &[i32]) -> anyhow::Result<bool> {
+        let [data, count, position, start, size] = [0, 1, 2, 3, 4].map(|i| self.get(memory, queue + i));
+        if !(0..size).contains(&position) || count as usize != record.len() { return Ok(false); }
+        let next = (position + count) % size;
+        if next == start { return Ok(false); }
+        for (i, &value) in record.iter().enumerate() { self.put(memory, (data + position) as u32 + i as u32, value & 0xff_ffff)?; }
+        self.put(memory, queue + 2, next)?;
+        Ok(true)
+    }
+
+    /// The gain the firmware has set, as it calculates with it itself (b7037a40).
+    fn fm_gain(&self) -> f32 {
+        let gain = self.scp[DIGITAL_GAIN] >> 20 << if self.scp[DIGITAL_GAIN - 1] != 0 { 4 } else { 2 };
+        let shift = self.scp[DIGITAL_SHIFT] >> 8 & 0xf;
+        (gain * if shift > 2 { 2 * (shift - 2) } else { 1 }) as f32
+    }
+
+    /// The FM program: every 10 ms a buffer of sound, a record of measurements
+    /// and the RDS bits.
+    fn run_fm(&mut self, mut signals: Option<&mut Signals>, memory: &mut Memory) -> anyhow::Result<()> {
+        let now = memory.now_us;
+        let mut program = self.fm.take().unwrap_or_else(|| FmProgram { due: now + fm::BLOCK_US, hz: 0.0, receiving: false, demodulator: Demodulator::default(), bits: Vec::new() });
+        while program.due <= now {
+            let due = program.due;
+            program.due += fm::BLOCK_US;
+            // The firmware sets up the queues after it has started the program.
+            if self.get(memory, FM_CONTROL + 1) as u32 != FM_CONTROL_ITEMS { continue; }
+            let control = self.queue_take(memory, FM_CONTROL)?;
+            let hz = self.fm_hz(memory);
+            if hz != program.hz {
+                // The tuner registers are written one by one: wait until they stay.
+                (program.hz, program.receiving) = (hz, false);
+            } else if let Some(signals) = &mut signals {
+                let (found, changed) = signals.tune(hz, true, &fm::FM);
+                if found && (changed || !program.receiving) {
+                    if changed { signals.begin(due); }
+                    program.demodulator = Demodulator::default();
+                    program.bits.clear();
+                    log::debug!("FM: {:.3} MHz", hz / 1e6);
+                }
+                program.receiving = found;
+            }
+            let heard = match &mut signals {
+                Some(signals) if program.receiving => {
+                    let first = Signals::position(due) as i64 - fm::BLOCK as i64;
+                    let samples = signals.read(first, fm::BLOCK, hz, 0.0, 0.0, fm::BLOCK);
+                    Some(program.demodulator.block(&samples, control.as_ref().is_some_and(|c| c[0] & FM_STEREO != 0)))
+                }
+                _ => None,
+            };
+            self.fm_block(memory, &mut program, control, heard)?;
+        }
+        self.fm = Some(program);
+        Ok(())
+    }
+
+    fn fm_block(&mut self, memory: &mut Memory, program: &mut FmProgram, control: Option<Vec<i32>>, heard: Option<Heard>) -> anyhow::Result<()> {
+        let buffer = control.as_ref().map_or(-1, |c| c[1]);
+        if (0..NARROW as i32).contains(&buffer) {
+            for n in 0..fm::SOUND {
+                let (left, right) = heard.as_ref().map_or((0.0, 0.0), |h| h.sound[n]);
+                for (side, value) in [left, right].into_iter().enumerate() {
+                    self.put(memory, (buffer as usize + 2 * n + side) as u32, (value * FM_LEVEL) as i32 & 0xff_ffff)?;
+                }
+            }
+        }
+        let mut status = [0; 34];
+        status[1] = buffer;
+        status[8] = FM_UNLOCKED;
+        (self.scp[POWER_ALL], self.scp[POWER_CHANNEL]) = (0, 0);
+        if let Some(heard) = &heard {
+            // Without a carrier that stands out there is no station: a search
+            // goes by the power alone.
+            let quality = (1.0 - 2.0 * heard.flutter).max(0.0);
+            status[3] = (heard.pilot_hz.max(0.0) / fm::PILOT_HZ * FM_PILOT * self.fm_gain()) as i32;
+            status[4] = (FM_QUALITY * quality) as i32;
+            for (item, hz) in status[13..].iter_mut().zip(heard.offset_hz) { *item = (hz * FM_OFFSET) as i32; }
+            for item in &mut status[23..33] { *item = (heard.flutter * FM_NOISE) as i32; }
+            let (all, channel) = heard.power;
+            self.scp[POWER_ALL] = ((all * FM_POWER) as u32).min(0x7f_ffff) << 8;
+            if quality > 0.0 {
+                (status[6], status[8]) = (FM_CARRIER, FM_LOCKED);
+                self.scp[POWER_CHANNEL] = ((channel * FM_POWER) as u32).min(0x7f_ffff) << 8;
+            }
+            program.bits.extend(&heard.rds);
+        }
+        self.queue_add(memory, FM_STATUS, &status)?;
+        while program.bits.len() >= 8 {
+            // A word that is not understood comes first.
+            let bits = program.bits[..8].iter().map(|&bit| if bit { FM_RDS_BIT } else { 0 });
+            let record: Vec<i32> = std::iter::once(0).chain(bits).collect();
+            if !self.queue_add(memory, FM_RDS, &record)? { break; }
+            program.bits.drain(..8);
+        }
+        // The firmware does not take them, for instance during a search.
+        if program.bits.len() > 256 { program.bits.clear(); }
+        self.mcp[MCP_STATUS] |= EVENT;
+        if self.scp[SCP_ENABLE] & POWER_MEASURED != 0 { self.scp[SCP_STATUS] |= POWER_MEASURED; }
+        Ok(())
+    }
+
     fn post(&mut self, memory: &mut Memory, code: u32, value: u32) -> anyhow::Result<()> {
         let write = self.item(RING_WRITE);
         let index = memory.read32(write)? % RING_SIZE;
@@ -438,7 +615,14 @@ impl Radio {
 
     fn poll(&mut self, memory: &mut Memory) -> anyhow::Result<()> {
         let now = memory.now_us;
-        if self.mcp[CONTROL] & RUN != 0 {
+        if self.mcp[CONTROL] & RUN == 0 || self.map[0x24 / 4] != FM_ITEMS { self.fm = None; }
+        else {
+            let mut reception = self.reception.take();
+            let result = self.run_fm(reception.as_mut().map(|r| &mut r.receiver.signals), memory);
+            self.reception = reception;
+            result?;
+        }
+        if self.mcp[CONTROL] & RUN != 0 && self.fm.is_none() {
             let mailbox = self.item(MAILBOX);
             let command = memory.read32(mailbox)?;
             if COMMANDS.contains(&command) {
@@ -471,7 +655,7 @@ impl Radio {
             Task::FindNull(due) | Task::Spectrum(due) | Task::FindFrame(due) => Some(due),
             _ => r.timed.then(|| r.receiver.window_end_us()),
         });
-        memory.next_radio_us = self.events.front().map(|e| e.0).into_iter().chain(self.gain_due).chain(received).min();
+        memory.next_radio_us = self.events.front().map(|e| e.0).into_iter().chain(self.gain_due).chain(received).chain(self.fm.as_ref().map(|f| f.due)).min();
         self.update_irq();
         Ok(())
     }
@@ -499,6 +683,7 @@ impl Fs2340RadioPort {
             map: [0; 0x10],
             events: VecDeque::new(),
             gain_due: None,
+            fm: None,
             irq,
             reception: None,
         }));
@@ -508,21 +693,21 @@ impl Fs2340RadioPort {
     }
 }
 
-/// Give the DAB receiver recordings: `[FREQ_KHZ=]FILE` each.
+/// Give the receiver recordings: `[FREQ_KHZ=]FILE` each.
 pub(crate) fn attach_recordings(port: &mut dyn Any, specs: &[String]) -> anyhow::Result<()> {
     let port = port.downcast_mut::<Fs2340RadioPort>().ok_or_else(|| anyhow::anyhow!("this machine has no FS2340 radio"))?;
     let mut radio = port.radio.lock().unwrap();
     for spec in specs {
-        radio.reception.get_or_insert_default().receiver.add(Recording::open(spec)?);
+        radio.reception.get_or_insert_default().receiver.signals.add(Recording::open(spec)?);
     }
     Ok(())
 }
 
-/// Let the DAB receiver hear an RTL-SDR stick (see [`Sdr::open`]).
+/// Let the receiver hear an RTL-SDR stick (see [`Sdr::open`]).
 pub(crate) fn attach_sdr(port: &mut dyn Any, address: &str, gain: Option<f32>) -> anyhow::Result<()> {
     let port = port.downcast_mut::<Fs2340RadioPort>().ok_or_else(|| anyhow::anyhow!("this machine has no FS2340 radio"))?;
     let sdr = Sdr::open(address, gain)?;
-    port.radio.lock().unwrap().reception.get_or_insert_default().receiver.set_live(sdr);
+    port.radio.lock().unwrap().reception.get_or_insert_default().receiver.signals.set_live(sdr);
     Ok(())
 }
 
@@ -530,7 +715,7 @@ impl Fs2340RadioPort {
     /// Keep hearing the same signals after a reset.
     pub(crate) fn keep_signals(&mut self, old: &mut Self) {
         if let Some(old) = &mut old.radio.lock().unwrap().reception {
-            self.radio.lock().unwrap().reception.get_or_insert_default().receiver.keep_signals(&mut old.receiver);
+            self.radio.lock().unwrap().reception.get_or_insert_default().receiver.signals = std::mem::take(&mut old.receiver.signals);
         }
     }
 }
@@ -686,5 +871,40 @@ mod tests {
         assert!(rig.line(SCP_IRQ));
         rig.write(SCP + 0x10, GAIN_MEASURED);
         assert!(!rig.line(SCP_IRQ));
+    }
+
+    /// Item of the FM program, which has another memory map.
+    fn fm_item(item: u32) -> u32 { ITEM_VIEW + 4 * (item + (FM_ITEMS >> 8)) }
+
+    #[test]
+    fn fm_program_fills_sound_buffers() {
+        let mut rig = Rig::new();
+        rig.write(MCP_MAP + 0x24, FM_ITEMS);
+        rig.write(MCP_MAP + 0x28, 0x44b800);
+        for (queue, count, size) in [(FM_CONTROL, 50, 150), (FM_STATUS, 34, 102), (FM_RDS, 9, 27)] {
+            for (i, value) in [queue + 5, count, 0, 0, size].into_iter().enumerate() {
+                rig.memory.write32(fm_item(queue + i as u32), value).unwrap();
+            }
+        }
+        // One buffer to fill, then none.
+        rig.memory.write32(fm_item(FM_CONTROL + 6), 0x5a62).unwrap();
+        rig.memory.write32(fm_item(FM_CONTROL + 3), 50).unwrap();
+        rig.memory.write32(fm_item(0x5a62), 1234).unwrap();
+        rig.poll_at(0);
+        assert_eq!(rig.memory.next_radio_us, Some(fm::BLOCK_US));
+        assert!(!rig.line(MCP_IRQ));
+        for (block, buffer) in [(1, 0x5a62), (2, 0xffff_ffff)] {
+            rig.poll_at(block * fm::BLOCK_US);
+            assert!(rig.line(MCP_IRQ));
+            rig.write(MCP + 0x18, EVENT);
+            let record = FM_STATUS + 5 + 34 * (block as u32 - 1);
+            assert_eq!(rig.memory.read32(fm_item(record + 1)).unwrap(), buffer);
+            assert_eq!(rig.memory.read32(fm_item(record + 8)).unwrap(), FM_UNLOCKED as u32);
+            assert_eq!(rig.memory.read32(fm_item(FM_STATUS + 2)).unwrap(), 34 * block as u32);
+        }
+        // Silence without a signal. The queue holds two records.
+        assert_eq!(rig.memory.read32(fm_item(0x5a62)).unwrap(), 0);
+        rig.poll_at(3 * fm::BLOCK_US);
+        assert_eq!(rig.memory.read32(fm_item(FM_STATUS + 2)).unwrap(), 68);
     }
 }

@@ -62,8 +62,9 @@ pub fn load_fs2340(image: &UpdateImage, chain_index: usize, thread: u8, flash_du
     let boot = Boot { image: image.clone(), chain: chain_index, thread };
     let mut cpu = build(&boot, flash_dump, None)?;
     cpu.fs2340_boot = Some(Arc::new(boot));
-    if let Ok(list) = std::env::var("METAEMU_DAB_IQ") {
-        attach_dab_iq(&mut cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
+    // The second name is the older one.
+    if let Ok(list) = std::env::var("METAEMU_RADIO_IQ").or_else(|_| std::env::var("METAEMU_DAB_IQ")) {
+        attach_radio_iq(&mut cpu, &list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())?;
     }
     if let Ok(address) = std::env::var("METAEMU_SDR") {
         let gain = std::env::var("METAEMU_SDR_GAIN").ok().map(|g| g.parse().context("METAEMU_SDR_GAIN")).transpose()?;
@@ -266,19 +267,21 @@ pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Let the DAB receiver hear recordings (unsigned 8-bit I/Q at 2.048 Msps), one
-/// per channel: `[FREQ_KHZ=]FILE`. Every other channel stays without a signal.
+/// Let the DAB and FM receiver hear recordings (unsigned 8-bit I/Q at
+/// 2.048 Msps), one per centre frequency: `[FREQ_KHZ=]FILE`. One recording
+/// holds a DAB channel or the FM stations up to 800 kHz from its centre.
+/// Every other frequency stays without a signal.
 ///
 /// Reception needs the real speed of the core: the firmware programs the timer
 /// divider 0x04830140 with 0x154 for 1 MHz, so the core runs at 341 MHz, and
 /// the default of the emulator is too slow to decode the audio in time while
 /// the other thread is busy. `METAEMU_CPU_MHZ` overrides it.
-pub fn attach_dab_iq(cpu: &mut MetaCpu, recordings: &[String]) -> Result<()> {
+pub fn attach_radio_iq(cpu: &mut MetaCpu, recordings: &[String]) -> Result<()> {
     if recordings.is_empty() { return Ok(()); }
     with_radio(cpu, |port| crate::peripherals::fs2340_radio::attach_recordings(port, recordings))
 }
 
-/// Let the DAB receiver hear an RTL-SDR stick, for channels without a
+/// Let the DAB and FM receiver hear an RTL-SDR stick, for channels without a
 /// recording. `address`: `HOST:PORT` of a running `rtl_tcp`, or empty to start
 /// it for the stick in this computer. `gain` in decibels, None = automatic.
 pub fn attach_sdr(cpu: &mut MetaCpu, address: &str, gain: Option<f32>) -> Result<()> {
@@ -292,7 +295,7 @@ fn with_radio(cpu: &mut MetaCpu, f: impl FnOnce(&mut dyn std::any::Any) -> Resul
     f(port.as_any_mut())
 }
 
-/// Core clock the firmware sets up (see [`attach_dab_iq`]).
+/// Core clock the firmware sets up (see [`attach_radio_iq`]).
 const CORE_MHZ: u32 = 341;
 
 /// Size of the picture returned by [`panel_rgb`].
