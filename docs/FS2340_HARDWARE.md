@@ -74,8 +74,9 @@ Proven: 809159d8 writes 1 to 0x02015000 and then loops; this is the reboot.
 
 The boot status is word 7 of the block at 0x02015020, 0x0201503c. Code that
 reboots ORs a mask into it first. Bit 0x10 is the recovery (DFU) request:
-b2007cf4 sets it and resets. According to `ghidra/annotations/dfu-recovery.tsv`
-(branch `fs2340`) nothing in this image calls that function, and the reachable
+b2007cf4 sets it and resets. According to `annotations/dfu-recovery.tsv`
+in the [Ghidra repository](https://github.com/maximevince/ghidra-meta-htp)
+nothing in this image calls that function, and the reachable
 reboots use the masks 0x0f, 0x40 (factory reset) and 0x20 (update).
 
 The firmware sets the watchdog to 0x8000000f. The public Linux driver of the
@@ -190,7 +191,8 @@ Three programmable or fixed blocks share the radio memory with the CPU:
                gain     resampler, AGC        (loaded code)         dispersal
 
 Code: resident SCP, MCP and tuner drivers at b1947000-b1959700, the DAB physical
-layer in overlay 5 ("DAB PHY V3.1.2"). Names: `ghidra/annotations/dab.tsv`.
+layer in overlay 5 ("DAB PHY V3.1.2"). Names: `annotations/dab.tsv` in
+the [Ghidra repository](https://github.com/maximevince/ghidra-meta-htp).
 Register values below were read from the running firmware, tuned to channel 5A.
 
 **What the model does.** Without a recording, `fs2340_radio.rs` answers the MCP

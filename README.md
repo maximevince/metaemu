@@ -20,7 +20,7 @@ All Markdown documentation and source-code comments in this repository must be w
 - **Skin map editor** (`metaemu-skinmap`; also built into the UI, see Key setup): draw display/button surfaces on a product photo and save `<nnnn>.json`
 - **Headless CLI**: automated tests, single-step, breakpoints, register dumps, optional real-time speed (`--realtime`)
 - **Native code**: a JIT for both modules ([docs/JIT.md](docs/JIT.md))
-- **Debugging**: GDB remote stub ([docs/GDB.md](docs/GDB.md)) and a Ghidra processor module ([ghidra/README.md](ghidra/README.md))
+- **Debugging**: GDB remote stub ([docs/GDB.md](docs/GDB.md)) and an image export for the separate [Ghidra processor module](https://github.com/maximevince/ghidra-meta-htp)
 - **Networking**: the emulated radio reaches the internet through a user-mode NAT, no administrator rights needed
 - **Cross-platform**: Linux and Windows (x86_64-pc-windows-gnu)
 
@@ -215,7 +215,6 @@ metaemu/
 ├── metaemu-netbridge/     # User-mode network for Ethernet and Wi-Fi
 ├── metaemu-skinmap/       # Skin map editor (PNG -> <nnnn>.json)
 ├── metaemu-ui/            # SDL3 GUI
-├── ghidra/                # Ghidra processor module, scripts and FS2340 annotations
 └── xtask/                 # Build automation (decoder generation)
 ```
 
