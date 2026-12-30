@@ -1,0 +1,375 @@
+//! FS2340 full-LLE boot: run the primary Master Loader read from the flash
+//! panic prefix, with the processor reset-ROM services emulated at the call
+//! veneers the loader uses.
+//!
+//! The primary body is stored compacted at `0xb00f4000` and executes in the
+//! large MiniM window at `0xb01e8000` (`pc = base + 2 * storage_offset`).
+//! Its external calls target the reset-ROM services at `0xb0000xxx` and the
+//! MiniM helper at `0xb01ff868`. Those services are not in the flash dump, so
+//! this module supplies the small set of primitives the loader needs:
+//! boot context, task creation, two blocking message queues, a software
+//! display sink, validation stubs and raw SPI-flash reads into guest RAM.
+//!
+//! The loader itself then does the real work: it parses the boot header and
+//! `enco` block table, verifies CRCs, decompresses every block, applies the
+//! setup writes, loads the resident chain, starts the secondary hardware
+//! threads and hands control to the application entry with its stack.
+
+use crate::audio::AudioBus;
+use crate::cpu::{MetaCpu, StopReason, ThreadContext};
+use crate::memory::MemRegion;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::fs2340::make_memory;
+use crate::hw::keytable::{self, KeyTable};
+use crate::peripherals::emu_strap::{set_encoder, PhaseSrc};
+use crate::peripherals::fs2340_gpio::KNOB_PINS;
+use crate::peripherals::fs2340_serial::FlashWindow;
+
+/// Storage address of the reconstructed primary loader body.
+const PRIMARY_BASE: u32 = 0xb00f_4000;
+/// MiniM entry of the primary loader (`boot_primary_entry`).
+const PRIMARY_ENTRY: u32 = 0xb01e_8670;
+/// Small boot RAM window covering `0xb0000000..0xb0200000` (including the
+/// primary loader's stack/data, reset block, scratch buffers and MiniM code).
+const BOOT_RAM_BASE: u32 = 0x3000_0000;
+const BOOT_RAM_SIZE: u32 = 0x0020_0000;
+/// Our synthetic reset-ROM boot-parameter block (`struct` in the loader).
+const BOOT_BLOCK: u32 = 0xb00c_8000;
+/// Pointer target read for the loader's boot/display validation call.
+const BOOT_PAIR: u32 = 0xb00c_9000;
+/// Scratch buffers referenced through the initial message fields.
+const MSG_BUF_A: u32 = 0xb00e_0000;
+const MSG_BUF_B: u32 = 0xb00e_2000;
+/// Stack given to the Master Loader task (grows upward on META).
+const LOADER_STACK: u32 = 0xb004_0000;
+
+const HLE_CTX: u32 = 0xb000_01f0;
+const HLE_TASK_NAME: u32 = 0xb000_0208;
+const HLE_VALIDATE1: u32 = 0xb000_0210;
+const HLE_TASK_CREATE: u32 = 0xb000_0218;
+const HLE_QUEUE_INIT: u32 = 0xb000_0220;
+const HLE_QUEUE_PUT: u32 = 0xb000_0228;
+const HLE_QUEUE_GET: u32 = 0xb000_0230;
+const HLE_TASK_WAKE: u32 = 0xb000_0258;
+const HLE_IO_SETUP: u32 = 0xb000_02f8;
+const HLE_ENTRY_FIX: u32 = 0xb000_0310;
+const HLE_DISPLAY: u32 = 0xb000_0338;
+const HLE_VALIDATE2: u32 = 0xb000_0340;
+const HLE_FLASH_READ: u32 = 0xb000_0348;
+const HLE_MEMSET: u32 = 0xb000_01a0;
+const HLE_RESET_MINIM: u32 = 0xb01f_f868;
+
+/// State shared by the synthetic reset-ROM service hooks.
+pub(crate) struct BootRomState {
+    flash: Vec<u8>,
+    boot_struct: u32,
+    queues: HashMap<u32, VecDeque<u32>>,
+    waiters: HashMap<u32, usize>,
+    calls: HashMap<u32, u64>,
+}
+
+impl BootRomState {
+    fn count(&mut self, pc: u32) {
+        *self.calls.entry(pc).or_insert(0) += 1;
+    }
+}
+
+/// PCs handled by [`rom_step`] before instruction fetch.
+pub(crate) fn is_rom_hle_pc(pc: u32) -> bool {
+    matches!(pc,
+        HLE_MEMSET | HLE_CTX | HLE_TASK_NAME | HLE_VALIDATE1 | HLE_TASK_CREATE |
+        HLE_QUEUE_INIT | HLE_QUEUE_PUT | HLE_QUEUE_GET | HLE_TASK_WAKE |
+        HLE_IO_SETUP | HLE_ENTRY_FIX | HLE_DISPLAY | HLE_VALIDATE2 |
+        HLE_FLASH_READ | HLE_RESET_MINIM)
+}
+
+#[inline]
+fn arg1(r: &crate::cpu::RegisterFile) -> u32 { r.d1[3] }
+#[inline]
+fn arg2(r: &crate::cpu::RegisterFile) -> u32 { r.d0[3] }
+#[inline]
+fn arg3(r: &crate::cpu::RegisterFile) -> u32 { r.d1[2] }
+#[inline]
+fn arg4(r: &crate::cpu::RegisterFile) -> u32 { r.d0[2] }
+#[inline]
+fn arg5(r: &crate::cpu::RegisterFile) -> u32 { r.d1[1] }
+#[inline]
+fn arg6(r: &crate::cpu::RegisterFile) -> u32 { r.d0[1] }
+
+fn ret(r: &mut crate::cpu::RegisterFile, value: u32) {
+    r.d0[0] = value;
+    r.pc = r.d1[4];
+}
+
+/// Execute a synthetic reset-ROM service at `pc`. Returns `None` when `pc`
+/// is not one of the hooked service addresses.
+pub(crate) fn rom_step(cpu: &mut MetaCpu, pc: u32, t: usize) -> Result<Option<StopReason>> {
+    if !is_rom_hle_pc(pc) { return Ok(None); }
+    let Some(rom) = cpu.fs2340_rom.clone() else { return Ok(None); };
+    let mut st = rom.lock().unwrap();
+    st.count(pc);
+    let trace = std::env::var_os("METAEMU_BOOT_TRACE").is_some();
+    if trace && matches!(pc, HLE_TASK_CREATE | HLE_FLASH_READ | HLE_TASK_NAME | HLE_VALIDATE1 | HLE_VALIDATE2) {
+        let r = &cpu.threads[t].regs;
+        eprintln!("[BOOTROM] T{} pc={pc:#010x} from={:#010x} args={:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            t, r.d1[4], arg1(r), arg2(r), arg3(r), arg4(r), arg5(r), arg6(r));
+    }
+    match pc {
+        HLE_MEMSET => {
+            let (dst, val, len) = (arg1(&cpu.threads[t].regs), arg2(&cpu.threads[t].regs), arg3(&cpu.threads[t].regs));
+            if let Ok(slice) = cpu.memory.get_slice_mut(dst, len as usize) {
+                slice.fill(val as u8);
+            } else {
+                for i in 0..len { let _ = cpu.memory.write8(dst.wrapping_add(i), val as u8); }
+            }
+            ret(&mut cpu.threads[t].regs, dst);
+        }
+        HLE_CTX => {
+            // boot_get_context(thread_index) -> boot parameter block pointer
+            ret(&mut cpu.threads[t].regs, st.boot_struct);
+        }
+        HLE_TASK_NAME => {
+            // task/io-handler lookup by name: return an opaque non-zero handle.
+            ret(&mut cpu.threads[t].regs, 1);
+        }
+        HLE_VALIDATE1 => {
+            // The loader's early flash/config validation expects 1.
+            ret(&mut cpu.threads[t].regs, 1);
+        }
+        HLE_TASK_CREATE => {
+            let entry = arg1(&cpu.threads[t].regs);
+            if trace { eprintln!("[BOOTROM] create task entry={entry:#010x}"); }
+            // Reset-ROM tasks are hardware threads. T0 is the boot thread and
+            // T1 is reserved for the application's second thread (the startup
+            // command configures it through the UXX port); put the Master
+            // Loader task on T2.
+            let th = &mut cpu.threads[2];
+            *th = ThreadContext::default();
+            th.regs.pc = entry;
+            th.regs.a0[0] = LOADER_STACK;
+            th.regs.ct[0] = 1;
+            th.regs.ct[29] |= 0x80; // MiniM enable
+            th.running = true;
+            th.halted = false;
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_QUEUE_INIT => {
+            let q = arg1(&cpu.threads[t].regs);
+            st.queues.insert(q, VecDeque::new());
+            st.waiters.remove(&q);
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_QUEUE_PUT => {
+            let (q, msg) = (arg1(&cpu.threads[t].regs), arg2(&cpu.threads[t].regs));
+            st.queues.entry(q).or_default().push_back(msg);
+            if let Some(w) = st.waiters.remove(&q) {
+                cpu.threads[w].regs.waiting = false;
+            }
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_QUEUE_GET => {
+            let q = arg1(&cpu.threads[t].regs);
+            if let Some(msg) = st.queues.entry(q).or_default().pop_front() {
+                ret(&mut cpu.threads[t].regs, msg);
+            } else {
+                // No message yet: block this hardware thread until a put wakes it.
+                st.waiters.insert(q, t);
+                let r = &mut cpu.threads[t].regs;
+                r.waiting = true;
+                cpu.slice_left = 0;
+                return Ok(Some(StopReason::None));
+            }
+        }
+        HLE_TASK_WAKE => {
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_IO_SETUP => {
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_ENTRY_FIX => {
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_DISPLAY => {
+            // The real reset ROM pushes display commands/pixels to the panel.
+            // The application redraws the whole screen; count the requests so
+            // a trace can prove the splash path ran, and succeed immediately.
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_VALIDATE2 => {
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_FLASH_READ => {
+            let (dst, len, offset) = (arg3(&cpu.threads[t].regs), arg4(&cpu.threads[t].regs), arg5(&cpu.threads[t].regs));
+            let off = offset as usize;
+            let n = len as usize;
+            let src = st.flash.get(off..off.saturating_add(n));
+            if let Ok(slice) = cpu.memory.get_slice_mut(dst, n) {
+                if let Some(src) = src {
+                    slice.copy_from_slice(src);
+                } else {
+                    slice.fill(0xff);
+                }
+            } else {
+                for i in 0..n {
+                    let b = src.and_then(|s| s.get(i)).copied().unwrap_or(0xff);
+                    let _ = cpu.memory.write8(dst.wrapping_add(i as u32), b);
+                }
+            }
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        HLE_RESET_MINIM => {
+            ret(&mut cpu.threads[t].regs, 0);
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(StopReason::None))
+}
+
+fn le32(b: &[u8], at: usize) -> Result<u32> {
+    let s = b.get(at..at + 4).ok_or_else(|| anyhow!("truncated at {at:#x}"))?;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// Reconstruct the compact primary loader from the flash record chain.
+fn extract_primary(flash: &[u8]) -> Result<Vec<u8>> {
+    if flash.len() < 0x100 { bail!("flash dump too small for the FS2340 boot prefix"); }
+    if le32(flash, 0)? != 0x01aa_5500 { bail!("FS2340 boot header magic not found"); }
+    let header_crc = crate::isu::crc16(&flash[..14]) ^ 0xffff;
+    let stored_crc = u16::from_be_bytes([flash[14], flash[15]]);
+    if header_crc != stored_crc { bail!("FS2340 boot header CRC mismatch"); }
+    let first = le32(flash, 4)?;
+    let marker = le32(flash, 8)?;
+    if first < 0x100 || marker < 0x100 { bail!("invalid FS2340 boot header pointers"); }
+    let mut body = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut at = first;
+    while at != 0 {
+        if !seen.insert(at) { bail!("cyclic primary record link at {at:#x}"); }
+        let end = at as usize + 128;
+        if at < 0x100 || at % 128 != 0 || end > flash.len() { bail!("primary record outside flash at {at:#x}"); }
+        let rec = &flash[at as usize..end];
+        if (crate::isu::crc16(&rec[..126]) ^ 0xffff) != u16::from_be_bytes([rec[126], rec[127]]) {
+            bail!("primary record CRC mismatch at {at:#x}");
+        }
+        let next = le32(rec, 120)?;
+        let len = u16::from_le_bytes([rec[124], rec[125]]);
+        if len != 128 { bail!("unexpected primary record length {len} at {at:#x}"); }
+        body.extend_from_slice(&rec[..120]);
+        at = next;
+        if body.len() > 0x1_0000 { bail!("primary loader body too large"); }
+    }
+    Ok(body)
+}
+
+fn write_words(memory: &mut crate::memory::Memory, addr: u32, words: &[(u32, u32)]) -> Result<()> {
+    for &(off, val) in words {
+        memory.write32(addr.wrapping_add(off), val)
+            .with_context(|| format!("boot block write at {addr:#010x}+{off:#x}"))?;
+    }
+    Ok(())
+}
+
+/// Boot the FS2340 through the real primary loader of a full SPI flash dump.
+pub fn load_fs2340_boot(flash_path: &Path, _thread: u8, audio: Option<Arc<AudioBus>>) -> Result<MetaCpu> {
+    let bytes = std::fs::read(flash_path)
+        .with_context(|| format!("reading FS2340 flash dump {}", flash_path.display()))?;
+    if bytes.is_empty() || bytes.len() > 0x0100_0000 {
+        bail!("FS2340 flash dump must fit in the 24-bit flash address space");
+    }
+    let primary = extract_primary(&bytes)?;
+    let flash = FlashWindow { base: 0, bytes: bytes.clone() };
+    let (mut memory, irq) = make_memory(flash, audio)?;
+    memory.add_region(MemRegion::ram(BOOT_RAM_BASE, BOOT_RAM_SIZE, "fs2340_boot_ram".to_string()));
+
+    // Put the compact primary body at its storage base; the MiniM fetch
+    // linearises execution addresses into this window.
+    {
+        let dst = memory.get_slice_mut(PRIMARY_BASE, primary.len()).context("primary loader load")?;
+        dst.copy_from_slice(&primary);
+    }
+
+    // Synthetic boot parameter block: the reset ROM would fill this from the
+    // header/hardware. The fields the primary loader consumes are:
+    //   +0x00 block length (0x100), copied to 0xb00f7050 by the entry,
+    //   +0x0c/+0x10 task attributes (ignored by our task_create),
+    //   +0x14/+0x18 first validation args (our check returns success),
+    //   +0x1c/+0x20 IO-handler setup args (no-op),
+    //   +0x24 non-zero display context handle,
+    //   +0xa8/+0xbc preallocated message buffers (advanced by the loader),
+    //   +0xcc initial flash offset (0: read the boot header),
+    //   +0xe8 pointer to the validation/driver context pair.
+    let mut block = vec![0u8; 0x100];
+    let put = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut block, 0x00, 0x100);
+    put(&mut block, 0x24, BOOT_PAIR.wrapping_add(8));
+    put(&mut block, 0xa8, MSG_BUF_A);
+    put(&mut block, 0xbc, MSG_BUF_B);
+    put(&mut block, 0xcc, 0);
+    put(&mut block, 0xe8, BOOT_PAIR);
+    {
+        let dst = memory.get_slice_mut(BOOT_BLOCK, block.len()).context("boot block")?;
+        dst.copy_from_slice(&block);
+    }
+    write_words(&mut memory, BOOT_PAIR, &[(0, 0), (4, 0), (8, 0), (12, 0)])?;
+
+    let mut cpu = MetaCpu::new(memory, irq);
+    let rom = Arc::new(Mutex::new(BootRomState {
+        flash: bytes,
+        boot_struct: 0xb00f_7050,
+        queues: HashMap::new(),
+        waiters: HashMap::new(),
+        calls: HashMap::new(),
+    }));
+    cpu.fs2340_rom = Some(rom.clone());
+    // At `boot_primary_entry`'s final jump (0xb01e8810) the reset-ROM task
+    // host must be gone; real reset ROM tears its tasks down before handing
+    // off. We ran the Master Loader on T2, so stop T2 (and any other helper
+    // thread) at the handoff so the application only sees T0/T1.
+    let rom_for_hook = rom.clone();
+    cpu.add_fix_hook(0xb01e_8810, Box::new(move |cpu: &mut MetaCpu| {
+        for i in 2..crate::NUM_HW_THREADS {
+            let th = &mut cpu.threads[i];
+            th.running = false;
+            th.halted = true;
+            th.regs.ct[0] = 0;
+            th.regs.waiting = false;
+        }
+        if let Ok(mut st) = rom_for_hook.lock() { st.waiters.clear(); }
+        // The application code is now in RAM: attach the panel key table and
+        // the knob encoders, exactly as the direct-loader path does.
+        const APP_RAM: (u32, usize) = (0x3200_0000, 0x0100_0000);
+        if let Ok(app) = cpu.memory.get_slice_mut(APP_RAM.0, APP_RAM.1) {
+            if let Some(table) = KeyTable::find_fs2340(app, APP_RAM.0) {
+                println!("[FS2340] {} panel keys", table.keys.len());
+                keytable::set_current(table);
+            }
+        }
+        let [a, b] = KNOB_PINS.map(|(bank, pin)| PhaseSrc::Gpio(bank, pin));
+        set_encoder(0, a, b, true);
+        set_encoder(1, PhaseSrc::Ladder(1, 4), PhaseSrc::Ladder(2, 8), false);
+    }));
+
+    // Start the primary loader entry on T0 with the reset-ROM calling
+    // convention: D1Ar1 = boot parameter block, D1.5 = code/stack bias base.
+    cpu.start_fs2340(&[(0, PRIMARY_ENTRY, 0xb00f_7050)]);
+    // All hardware threads executed MiniM code on the real chip once the
+    // reset ROM entered the loader; the startup command only writes A0StP
+    // and PC for T1, not TXPRIVEXT.
+    for i in 0..crate::NUM_HW_THREADS { cpu.threads[i].regs.ct[29] |= 0x80; }
+    let r = &mut cpu.threads[0].regs;
+    r.d1[3] = BOOT_BLOCK;      // D1Ar1: boot parameter block
+    r.d0[3] = 0;               // D0Ar2
+    r.d1[5] = 0xb01e_c678;     // D1.5: bias base (entry computes a small frame)
+    r.d1[4] = 0;               // return address (the loader never returns to ROM)
+    println!("[FS2340] booting through the real primary loader ({} bytes, entry {PRIMARY_ENTRY:#010x})", primary.len());
+    Ok(cpu)
+}
+
+/// Summary of synthetic reset-ROM calls (diagnostics).
+pub fn rom_calls(cpu: &MetaCpu) -> HashMap<u32, u64> {
+    cpu.fs2340_rom.as_ref().map(|s| s.lock().unwrap().calls.clone()).unwrap_or_default()
+}

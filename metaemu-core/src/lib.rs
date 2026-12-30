@@ -15,6 +15,7 @@ pub mod config;
 pub mod cpu;
 pub mod flash;
 pub mod fs2340;
+pub mod fs2340_boot;
 pub mod fs2340_flash;
 pub mod fs2340_image;
 pub mod gdb;
@@ -34,6 +35,7 @@ pub use cpu::{MetaCpu, RegisterFile, ThreadContext, StopReason, Breakpoint, Exce
 pub use audio::{AudioBus, AudioFormat};
 pub use flash::{At45dbFlash, BootChain, BootRecord, parse_boot_script};
 pub use isu::isu_to_flash;
+pub use fs2340_boot::load_fs2340_boot;
 pub use loader::{create_cpu_from_ram_image, load_core_image, create_cpu_from_flash_lle, create_cpu_from_flash_lle_mode, create_cpu_from_flash_lle_rom};
 pub use memory::{Memory, MemRegion, Perms, MemError, LedWatch};
 pub use peripherals::{Peripheral, IrqController, FsbEngine, fsb_type_name, CoreMemPort};

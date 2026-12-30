@@ -122,29 +122,13 @@ fn both<T: 'static>(old: &MetaCpu, new: &MetaCpu, base: u32, f: impl FnOnce(&mut
     Ok(())
 }
 
-/// `audio`: the sound output to use instead of a new one.
-fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -> Result<MetaCpu> {
-    let &Boot { ref image, chain: chain_index, thread } = boot;
-    let chain = image.chains.get(chain_index)
-        .ok_or_else(|| anyhow!("FS2340 chain index {chain_index} out of range (have {})", image.chains.len()))?;
-
+/// Build the common FS2340 machine (RAM windows, peripherals, radio, audio).
+pub(crate) fn make_memory(flash: FlashWindow, audio: Option<Arc<AudioBus>>) -> Result<(Memory, Arc<Mutex<SystemIrqController>>)> {
     let mut memory = Memory::new();
     memory.fs2340 = true;
     if let Some(audio) = audio { memory.audio = audio; }
     add_fs2340_ram(&mut memory);
     let irq = Arc::new(Mutex::new(SystemIrqController::new_fs2340()));
-    let flash = match flash_dump {
-        Some(path) => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("reading FS2340 flash dump {}", path.display()))?;
-            if bytes.is_empty() || bytes.len() > 0x0100_0000 {
-                bail!("FS2340 flash dump must fit in the 24-bit flash address space");
-            }
-            FlashWindow { base: 0, bytes }
-        }
-        None if image.flash.len() > 0x0100_0000 - FLASH_BASE => bail!("the update does not fit in the flash"),
-        None => FlashWindow { base: FLASH_BASE, bytes: image.flash.clone() },
-    };
     let panel_gpio = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let mut flash_serial = Fs2340Serial::new(0x0201_6500, 92, irq.clone(), Some(flash));
     flash_serial.attach_panel(panel_gpio.clone());
@@ -182,6 +166,28 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
         let region = MemRegion::mmio(map.base_addr(), map.size(), map.name().to_owned(), peripheral.clone());
         memory.add_region(region);
     }
+    Ok((memory, irq))
+}
+
+/// `audio`: the sound output to use instead of a new one.
+fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -> Result<MetaCpu> {
+    let &Boot { ref image, chain: chain_index, thread } = boot;
+    let chain = image.chains.get(chain_index)
+        .ok_or_else(|| anyhow!("FS2340 chain index {chain_index} out of range (have {})", image.chains.len()))?;
+
+    let flash = match flash_dump {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading FS2340 flash dump {}", path.display()))?;
+            if bytes.is_empty() || bytes.len() > 0x0100_0000 {
+                bail!("FS2340 flash dump must fit in the 24-bit flash address space");
+            }
+            FlashWindow { base: 0, bytes }
+        }
+        None if image.flash.len() > 0x0100_0000 - FLASH_BASE => bail!("the update does not fit in the flash"),
+        None => FlashWindow { base: FLASH_BASE, bytes: image.flash.clone() },
+    };
+    let (mut memory, irq) = make_memory(flash, audio)?;
 
     let mut startup_words: Option<&Vec<u32>> = None;
     let mut setup_writes: Vec<(u32, u32)> = Vec::new();

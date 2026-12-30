@@ -830,7 +830,7 @@ pub struct MetaCpu {
     pub boot_log: Vec<String>,
     /// Instructions executed per thread before switching (round robin).
     pub timeslice: u32,
-    slice_left: u32,
+    pub(crate) slice_left: u32,
     /// FS2340: cycles each thread still owes the others for native routines
     /// that cost more than the rest of its slice.
     slice_debt: [u64; NUM_HW_THREADS],
@@ -838,6 +838,9 @@ pub struct MetaCpu {
     slice_start: u64,
     /// What an FS2340 machine loads again after a reset.
     pub(crate) fs2340_boot: Option<Arc<crate::fs2340::Boot>>,
+    /// Synthetic reset-ROM services while an FS2340 boot runs the real
+    /// primary loader from flash.
+    pub(crate) fs2340_rom: Option<Arc<Mutex<crate::fs2340_boot::BootRomState>>>,
     decode: DecodeCache,
     pub last_fault: Option<Fault>,
     /// Unmodelled MMIO addresses already reported once.
@@ -1289,7 +1292,7 @@ impl MetaCpu {
         Self {
             irq_status, threads, active_thread: 0, cur_pc_width: 4, memory, irq_controller, fsb: None, cycle_count: 0, instruction_count: 0,
             breakpoints: HashMap::new(), single_step: false, stop_reason: StopReason::None,
-            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64, slice_debt: [0; NUM_HW_THREADS], slice_start: 0, fs2340_boot: None,
+            boot_stage: BootStage::Init, boot_log: Vec::new(), timeslice: 64, slice_left: 64, slice_debt: [0; NUM_HW_THREADS], slice_start: 0, fs2340_boot: None, fs2340_rom: None,
             decode: DecodeCache::default(), last_fault: None, mmio_seen: HashSet::new(), probe: std::env::var_os("METAEMU_PROBE").map(|_| Default::default()),
             trace: TraceRing::default(),
             trace_enabled: std::env::var_os("METAEMU_NO_TRACE_RING").is_none(),
@@ -1906,8 +1909,25 @@ impl MetaCpu {
         else { r.kicks += n; if r.kicks > 0 { r.tr[0] |= 2; } r.waiting = false; }
         true
     }
+    fn rw_note(&self, a: u32) {
+        static CFG: std::sync::OnceLock<Option<(u32, u32, Mutex<HashSet<u32>>)>> = std::sync::OnceLock::new();
+        let Some((lo, hi, seen)) = CFG.get_or_init(|| {
+            let v = std::env::var("METAEMU_READWATCH").ok()?;
+            let (s, e) = v.split_once(':')?;
+            let lo = u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()?;
+            let hi = u32::from_str_radix(e.trim_start_matches("0x"), 16).ok()?;
+            Some((lo, hi, Mutex::new(HashSet::new())))
+        }).as_ref() else { return };
+        if a >= *lo && a < *hi {
+            let blk = a & !63;
+            if seen.lock().unwrap().insert(blk) {
+                eprintln!("[READ] {:08x}", blk);
+            }
+        }
+    }
     fn ld8(&mut self, a: u32) -> Result<u32, String> {
         if self.dbg.watching { self.debug_access(a, 1, None); }
+        self.rw_note(a);
         match self.memory.read8(a) { Ok(v) => Ok(v as u32), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, None); Ok(0) } Err(e) => Err(e.to_string()) }
     }
     /// TXUXXRXRQ request: DREADY(31) RDnWR(16) thread(13:12) reg(8:4) unit(3:0).
@@ -1962,13 +1982,33 @@ impl MetaCpu {
         if a & 3 != 0 {
             let mut v = 0; for i in 0..4 { v |= self.ld8(a.wrapping_add(i))? << (8 * i); } return Ok(v);
         }
+        self.rw_note(a);
         match self.memory.read32(a) { Ok(v) => Ok(v), Err(MemError::Unmapped { .. }) if Self::is_io(a) => { self.mmio_note(a, None); Ok(self.mmio_read(a)) } Err(e) => Err(e.to_string()) }
     }
     fn ld16(&mut self, a: u32) -> Result<u32, String> { Ok(self.ld8(a)? | (self.ld8(a.wrapping_add(1))? << 8)) }
     fn watch_hit(&self, a: u32, v: u32, size: u32) {
         if self.watch.iter().any(|&(s, e)| a < e && a.wrapping_add(size) > s) {
+            if let Some(path) = env_val!("METAEMU_HEAD_NOTIFY") {
+                let r = self.active_regs_ref();
+                if r.pc == 0xb2011688 && a == 0xb2abc86b {
+                    let _ = std::fs::write(path, format!("{} {:08x} {} {}\n", self.instruction_count, v, self.cycle_count, self.emulated_us()));
+                    if let Some(k) = env_val!("METAEMU_HEAD_KEY") {
+                        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            let mut it = k.split(':');
+                            if let (Some(c), Some(i)) = (it.next().and_then(|x| x.parse().ok()), it.next().and_then(|x| x.parse().ok())) {
+                                crate::peripherals::panel_ladder(c, Some(i));
+                                eprintln!("[HEADKEY] ladder {} idx {}", c, i);
+                            }
+                        }
+                    }
+                }
+            }
             let r = self.active_regs_ref();
-            eprintln!("WATCH T{} pc={:08x} [{:08x}]<-{:08x} (size {}) D1RtP={:08x} insn={}", self.active_thread, r.pc, a, v, size, r.d1[4], self.instruction_count);
+            let ctx = self.memory.read32(0xb2ab8434 + 0x24).unwrap_or(0);
+            let p2 = self.memory.read32(0xb2ab8784).unwrap_or(0);
+            let decrow = self.memory.read32(0xb2ab83d0).unwrap_or(0);
+            eprintln!("WATCH T{} pc={:08x} [{:08x}]<-{:08x} (size {}) D1RtP={:08x} D1.6={:08x} D1.2={:08x} D1.3={:08x} ctxW={} ptr={:08x} row={} insn={}", self.active_thread, r.pc, a, v, size, r.d1[4], r.d1[6], r.d1[2], r.d1[3], ctx, p2, decrow, self.instruction_count);
         }
     }
     fn st8(&mut self, a: u32, v: u32) -> Result<(), String> {
@@ -2266,9 +2306,20 @@ impl MetaCpu {
         let b = ((pc >> 2) & 0xFFFF) as usize;
         if self.pc_filter[b >> 6] >> (b & 63) & 1 != 0 { return false; }
         if (0x8000_1FFC..0x8000_2400).contains(&pc) { return false; }
+        if self.fs2340_rom.is_some() && crate::fs2340_boot::is_rom_hle_pc(pc) { return false; }
         // METAEMU_FWLOG hooks the logger entries in step_body: keep those two
         // PCs on the full path so the logger also works with the JIT on.
         if env_on!("METAEMU_FWLOG") { let (e, l) = Self::fwlog_pcs(); if pc == e || pc == l { return false; } }
+        if env_on!("METAEMU_DEBUG_SHELL") && (pc >= 0x32500000 && pc < 0x32500080) {
+            let w = self.memory.read32(pc).unwrap_or(0);
+            let b = self.memory.read32(0x32500068).unwrap_or(0);
+            eprintln!("[SHELL] pc={:08x} word={:08x} m68={:08x}", pc, w, b);
+        }
+        if env_on!("METAEMU_DEBUG_212") && pc == 0xb212d188 { return false; }
+        if env_on!("METAEMU_DEBUG_SHELL") && pc >= 0x32500000 && pc < 0x32500080 { return false; }
+        if env_on!("METAEMU_DUMP_IMG") && pc == 0xb2011a40 { return false; }
+        if env_on!("METAEMU_PNGERR") && (pc == 0xb201493c || pc == 0xb20160c8) { return false; }
+        if env_on!("METAEMU_PNGREADCALL") && pc == 0xb20108dc { return false; }
         if env_on!("METAEMU_KDUMP") {
             static KPCS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
             let k = KPCS.get_or_init(|| std::env::var("METAEMU_KDUMP").ok().map(|v| v.split(',')
@@ -2864,6 +2915,65 @@ impl MetaCpu {
             return Ok(StopReason::Halt);
         }
         let pc = self.threads[t].regs.pc;
+        if env_on!("METAEMU_DEBUG_SHELL") && (pc >= 0x32500000 && pc < 0x32500090) {
+            let w = self.memory.read32(pc).unwrap_or(0);
+            let b0 = self.memory.read32(0x32500000).unwrap_or(0);
+            let b68 = self.memory.read32(0x32500068).unwrap_or(0);
+            eprintln!("[SHELL2] pc={:08x} w={:08x} b0={:08x} b68={:08x}", pc, w, b0, b68);
+        }
+        if env_on!("METAEMU_DUMP_IMG") && pc == 0xb2011a40 {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let r = &self.threads[t].regs;
+            let ptr = r.d1[3];
+            let len = r.d0[3];
+            let typ = r.d1[2];
+            let thumb = r.d0[2];
+            let mut v = Vec::with_capacity(len as usize);
+            for i in 0..len { v.push(self.memory.read8(ptr.wrapping_add(i)).unwrap_or(0)); }
+            let name = format!("/tmp/v46_dump_{}_{}.bin", n, self.instruction_count);
+            let _ = std::fs::write(&name, &v);
+            eprintln!("[DUMPIMG] T{} n={} ptr={:08x} len={} typ={} thumb={} ret={:08x} -> {} head={:02x?}", t, n, ptr, len, typ, thumb, r.d1[4], name, &v[..v.len().min(16)]);
+        }
+        if env_on!("METAEMU_DEBUG_212") && pc == 0xb212d188 {
+            let r = &self.threads[t].regs;
+            let p2 = r.d0[5];
+            let a = self.memory.read32(p2 + 0x10).unwrap_or(0);
+            let b = self.memory.read32(a).unwrap_or(0);
+            let c = self.memory.read32(b + 0x14).unwrap_or(0);
+            eprintln!("[DBG212] insn={} p2={:08x} A={:08x} B={:08x} C={:08x}", self.instruction_count, p2, a, b, c);
+        }
+        if env_on!("METAEMU_PNGREADCALL") && pc == 0xb20108dc {
+            let r = &self.threads[t].regs;
+            let png = r.d1[3];
+            let buf = r.d0[3];
+            let len = r.d1[2];
+            let st = self.memory.read32(png + 0x7c).unwrap_or(0);
+            let ptr = self.memory.read32(st).unwrap_or(0);
+            let rem = self.memory.read32(st + 4).unwrap_or(0);
+            let row = self.memory.read32(0xb2ab83d0).unwrap_or(0);
+            eprintln!("[READFN] insn={} row={} png={:08x} buf={:08x} len={} st={:08x} ptr={:08x} rem={}", self.instruction_count, row, png, buf, len, st, ptr, rem);
+        }
+        if env_on!("METAEMU_PNGERR") && pc == 0xb201493c {
+            let r = &self.threads[t].regs;
+            let a1 = r.d1[3]; let a2 = r.d0[3];
+            let rd = |p: u32| -> String { let mut v = Vec::new(); for i in 0..64 { match self.memory.read8(p.wrapping_add(i)) { Ok(0)|Err(_) => break, Ok(c) => v.push(c) } } String::from_utf8_lossy(&v).to_string() };
+            let row = self.memory.read32(0xb2ab83d0).unwrap_or(0);
+            eprintln!("[PNGERR] insn={} row={} a1={:08x} a2={:08x} s1=\"{}\" s2=\"{}\"", self.instruction_count, row, a1, a2, rd(a1), rd(a2));
+        }
+        if env_on!("METAEMU_PNGERR") && pc == 0xb20160c8 {
+            let row = self.memory.read32(0xb2ab83d0).unwrap_or(0);
+            if row < 3 || (row > 136 && row < 147) || (row > 195 && row < 201) {
+                let r = &self.threads[t].regs;
+                let p2 = r.d0[3];
+                let sample = |off: usize| -> String { let a = p2.wrapping_add(off as u32); let mut v = Vec::new(); for i in 0..16u32 { v.push(self.memory.read8(a.wrapping_add(i)).unwrap_or(0)); } v.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join("") };
+                eprintln!("[PNGREAD] insn={} T{} row={} p1={:08x} p2={:08x} p3={:08x} ret={:08x} s0={} sc={}", self.instruction_count, t, row, r.d1[3], p2, r.d1[2], r.d1[4], sample(0), sample(11524*4));
+            }
+        }
+        if self.fs2340_rom.is_some() {
+            if let Some(stop) = crate::fs2340_boot::rom_step(self, pc, t)? { return Ok(stop); }
+        }
         // METAEMU_PCSAMPLE=from:every (decimal insns): sample (thread, pc) every
         // `every` instructions after `from`; print the top 20 every 20M insns.
         if self.dbg_any {

@@ -574,10 +574,10 @@ enum Commands {
         at_insn: u64,
     },
 
-    /// Boot the application of an FS2340 update file (the boot loader is skipped)
+    /// Boot an FS2340 application (directly, or through the real primary loader in a flash dump)
     RunFs2340 {
         /// Update file (.isu.bin)
-        #[arg(required_unless_present = "update_image")]
+        #[arg(required_unless_present_any = ["update_image", "boot_from_flash"])]
         update: Option<PathBuf>,
 
         /// Older way to name the update file
@@ -591,6 +591,11 @@ enum Commands {
         /// Full SPI flash dump to use instead of the update's flash contents
         #[arg(long, value_name = "FILE")]
         flash_dump: Option<PathBuf>,
+
+        /// Boot through the real primary loader in --flash-dump instead of
+        /// loading the update's resident chain directly
+        #[arg(long)]
+        boot_from_flash: bool,
 
         /// Keep the flash contents (settings) in FILE: loaded if it exists,
         /// updated when the firmware writes. Delete it for a factory reset
@@ -725,9 +730,15 @@ fn main() -> anyhow::Result<()> {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
         }
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, flash_readonly, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
-            let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
-            let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, boot_from_flash, flash_state, flash_readonly, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
+            let mut cpu = if boot_from_flash {
+                let flash = flash_dump.as_deref().ok_or_else(|| anyhow::anyhow!("--boot-from-flash needs --flash-dump"))?;
+                metaemu_core::load_fs2340_boot(flash, thread, None)?
+            } else {
+                let file = update.or(update_image).ok_or_else(|| anyhow::anyhow!("run-fs2340 needs an update file (or --boot-from-flash)"))?;
+                let update = UpdateImage::open(&file)?;
+                metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?
+            };
             if flash_readonly { metaemu_core::fs2340::set_flash_readonly(&mut cpu, true)?; }
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
