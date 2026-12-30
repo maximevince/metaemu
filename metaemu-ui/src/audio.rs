@@ -12,11 +12,12 @@ use sdl3::audio::{AudioCallback, AudioFormat as SdlFormat, AudioSpec, AudioStrea
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Cushion queued in the bus before playback (re)starts; > one DMA buffer
-/// (~26 ms) plus scheduling jitter of the emulator thread.
-const PREBUFFER_MS: usize = 120;
+/// Cushion queued in the bus before playback (re)starts. More than the 200 ms
+/// the emulation thread may fall behind and still catch up (`MAX_LAG_US`), as
+/// happens while the JIT translates a new part of the firmware.
+const PREBUFFER_MS: usize = 250;
 /// Latency bound: above this much buffered audio the excess is dropped.
-const MAX_BUFFERED_MS: usize = 300;
+const MAX_BUFFERED_MS: usize = 500;
 
 /// Shared between the SDL callback and the UI thread.
 #[derive(Default)]
