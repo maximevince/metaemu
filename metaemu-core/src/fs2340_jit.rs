@@ -14,8 +14,8 @@
 use super::*;
 use crate::jit::{Compiler, Ins, Op, Shape, TraceFn, Xop};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Condvar};
 
 const SLOTS: usize = 1 << 17;
 const MAX_OPS: usize = 32;
@@ -54,6 +54,8 @@ struct Trace2 {
     /// The variant with any entry and exit, compiled when often needed.
     any: Option<TraceFn>,
     any_missed: Cell<u8>,
+    /// Times it was looked up without a translation, for the compiler threads.
+    wanted: Arc<AtomicU32>,
     /// Trace of the same key built before this one.
     older: u32,
     /// Last two successors: (key, trace).
@@ -67,11 +69,28 @@ struct Run {
     start: u32,
     code: Vec<u8>, ends: bool }
 
-struct Job { round: u32, trace: u32, pc: u32, ops: Vec<Ins>, shape: Shape }
+struct Job { round: u32, trace: u32, pc: u32, ops: Vec<Ins>, shape: Shape, wanted: Arc<AtomicU32> }
 struct Done { round: u32, trace: u32, any: bool, f: Option<TraceFn> }
 
+/// Jobs for the compiler threads, and whether more can come.
+type Queue = Arc<(Mutex<(Vec<Job>, bool)>, Condvar)>;
+
+/// Wait for work and take up to a batch, the most wanted first: when a new part
+/// of the firmware starts, its loops must not wait for all the code around them.
+fn take_jobs(queue: &Queue) -> Option<Vec<Job>> {
+    let mut q = queue.0.lock().unwrap();
+    while q.0.is_empty() {
+        if !q.1 { return None; }
+        q = queue.1.wait(q).unwrap();
+    }
+    if !q.1 { return None; }
+    let rest = q.0.len().saturating_sub(BATCH);
+    if rest > 0 { q.0.sort_by_cached_key(|j| j.wanted.load(Ordering::Relaxed)); }
+    Some(q.0.split_off(rest))
+}
+
 /// The compiler threads. They end when this is dropped.
-struct Pool { jobs: mpsc::Sender<Job>, results: mpsc::Receiver<Done>, ready: Arc<AtomicBool>, waiting: usize }
+struct Pool { jobs: Queue, results: mpsc::Receiver<Done>, ready: Arc<AtomicBool>, waiting: usize }
 
 fn new_compiler() -> Option<Compiler> {
     Compiler::new(jit_ld as *const u8, jit_st as *const u8, jit_range as *const u8, jit_exec as *const u8,
@@ -80,21 +99,16 @@ fn new_compiler() -> Option<Compiler> {
 
 impl Pool {
     fn new() -> Self {
-        let (jobs, queue) = mpsc::channel::<Job>();
+        let jobs: Queue = Arc::new((Mutex::new((Vec::new(), true)), Condvar::new()));
         let (out, results) = mpsc::channel();
-        let queue = Arc::new(Mutex::new(queue));
         let ready = Arc::new(AtomicBool::new(false));
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        for _ in 0..(cores / 4).clamp(1, 4) {
-            let (queue, out, ready) = (queue.clone(), out.clone(), ready.clone());
+        for _ in 0..(cores / 3).clamp(1, 8) {
+            let (queue, out, ready) = (jobs.clone(), out.clone(), ready.clone());
             let work = move || {
                 let mut comp = new_compiler();
                 loop {
-                    let batch: Vec<Job> = {
-                        let q = queue.lock().unwrap();
-                        let Ok(first) = q.recv() else { return };
-                        std::iter::once(first).chain(q.try_iter().take(BATCH - 1)).collect()
-                    };
+                    let Some(batch) = take_jobs(&queue) else { return };
                     let mut define = |comp: &mut Option<Compiler>| -> Vec<_> {
                         batch.iter().map(|j| comp.as_mut().and_then(|c| c.define(j.pc, &j.ops, j.shape))).collect()
                     };
@@ -115,6 +129,13 @@ impl Pool {
             let _ = std::thread::Builder::new().name("fs2340-jit".into()).spawn(work);
         }
         Pool { jobs, results, ready, waiting: 0 }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.jobs.0.lock() { q.1 = false; }
+        self.jobs.1.notify_all();
     }
 }
 
@@ -167,7 +188,7 @@ impl MetaCpu {
     fn f2_trace(&mut self, key: u32) -> Option<u32> {
         let s = slot_of(key);
         let (k, i) = self.f2.slots[s];
-        if k == key && self.f2_valid(i) { return Some(i).filter(|&i| self.f2.traces[i as usize].f.is_some()); }
+        if k == key && self.f2_valid(i) { return self.f2_ready(i); }
         // Another trace took its place, or the code changed (back) since.
         if k != EMPTY {
             let mut j = self.f2.newest.get(&key).copied().unwrap_or(NONE);
@@ -175,7 +196,7 @@ impl MetaCpu {
                 if self.f2_valid(j) {
                     self.f2.slots[s] = (key, j);
                     self.f2.stats.4 += 1;
-                    return Some(j).filter(|&j| self.f2.traces[j as usize].f.is_some());
+                    return self.f2_ready(j);
                 }
                 j = self.f2.traces[j as usize].older;
             }
@@ -184,6 +205,15 @@ impl MetaCpu {
         if self.f2.hot[s] < self.jit_hot_min { return None; }
         self.f2.hot[s] = 0;
         self.f2_build(key & !1)
+    }
+
+    /// Trace `i` if it is translated; if not, it is one more time wanted.
+    #[inline]
+    fn f2_ready(&self, i: u32) -> Option<u32> {
+        let t = &self.f2.traces[i as usize];
+        if t.f.is_some() { return Some(i); }
+        t.wanted.store(t.wanted.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+        None
     }
 
     /// The code of trace `i` is unchanged. A write to its page only means that
@@ -240,7 +270,10 @@ impl MetaCpu {
     fn f2_send(&mut self, trace: u32, pc: u32, ops: Vec<Ins>, shape: Shape) {
         let round = self.f2.round;
         let pool = self.f2.pool.get_or_insert_with(Pool::new);
-        if pool.jobs.send(Job { round, trace, pc, ops, shape }).is_ok() { pool.waiting += 1; }
+        let wanted = self.f2.traces[trace as usize].wanted.clone();
+        pool.jobs.0.lock().unwrap().0.push(Job { round, trace, pc, ops, shape, wanted });
+        pool.jobs.1.notify_one();
+        pool.waiting += 1;
         if cfg!(test) || env_on!("METAEMU_JIT_SYNC") {
             while self.f2.pool.as_ref().is_some_and(|p| p.waiting > 0) { self.f2_collect(); std::thread::yield_now(); }
         }
@@ -297,7 +330,7 @@ impl MetaCpu {
             key: run.first.key, pc, insns: run.ops.iter().map(|o| (o.at, o.w)).collect(), page: run.first.page, gen: Cell::new(run.first.gen), epoch: run.first.epoch,
             start: run.start, code: run.code, prefix, taken, pass: if by_branch { taken[n] } else { prefix[n] } as u32, hw_loop,
             masks: matches!(run.ops.last().map(|o| o.op), Some(Op::Interp { .. } | Op::Swap { .. } | Op::Mov { dst: (U_TR, _), .. })),
-            f: None, any: None, any_missed: Cell::new(0), older, links: Cell::new([(EMPTY, NONE); 2]),
+            f: None, any: None, any_missed: Cell::new(0), wanted: Arc::default(), older, links: Cell::new([(EMPTY, NONE); 2]),
         });
         self.f2.slots[slot_of(run.first.key)] = (run.first.key, i);
         if n != 0 { self.f2_send(i, pc, run.ops, Shape { any: false, hw_loop }); }
@@ -308,7 +341,10 @@ impl MetaCpu {
     #[cold]
     fn f2_want_any(&mut self, i: u32) {
         let t = &self.f2.traces[i as usize];
-        if t.any_missed.get() >= ANY_AFTER { return; }
+        if t.any_missed.get() >= ANY_AFTER {
+            if t.any.is_none() { t.wanted.fetch_add(1, Ordering::Relaxed); }
+            return;
+        }
         t.any_missed.set(t.any_missed.get() + 1);
         if t.any_missed.get() < ANY_AFTER { return; }
         let (pc, hw_loop) = (t.pc, t.hw_loop);
