@@ -298,6 +298,16 @@ fn with_radio(cpu: &mut MetaCpu, f: impl FnOnce(&mut dyn std::any::Any) -> Resul
 /// Core clock the firmware sets up (see [`attach_radio_iq`]).
 const CORE_MHZ: u32 = 341;
 
+/// Make the flash chip ignore erase/program commands (write-protected mode).
+pub fn set_flash_readonly(cpu: &mut MetaCpu, readonly: bool) -> Result<()> {
+    let peripheral = cpu.memory.get_peripheral(0x0201_6500).context("this machine has no FS2340 flash")?;
+    let mut guard = peripheral.lock().unwrap();
+    guard.as_any_mut().downcast_mut::<Fs2340Serial>()
+        .context("no FS2340 serial port at 0x02016500")?
+        .set_flash_readonly(readonly);
+    Ok(())
+}
+
 /// Size of the picture returned by [`panel_rgb`].
 pub const PANEL_SIZE: (u32, u32) = (320, 240);
 

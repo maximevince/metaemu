@@ -597,6 +597,10 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         flash_state: Option<PathBuf>,
 
+        /// Make the flash chip read-only (ignore erase/program commands)
+        #[arg(long)]
+        flash_readonly: bool,
+
         /// Plug in a USB stick with the files of this folder (read-only)
         #[arg(long, value_name = "DIR")]
         usb_dir: Option<PathBuf>,
@@ -721,9 +725,10 @@ fn main() -> anyhow::Result<()> {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
         }
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, flash_state, flash_readonly, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             let mut cpu = metaemu_core::fs2340::load_fs2340(&update, chain, thread, flash_dump.as_deref())?;
+            if flash_readonly { metaemu_core::fs2340::set_flash_readonly(&mut cpu, true)?; }
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
             if let Some(address) = &sdr {

@@ -53,6 +53,8 @@ pub(crate) struct Fs2340Serial {
     /// Erase and program operations so far.
     pub(crate) flash_writes: u64,
     write_enabled: bool,
+    /// Ignore erase/program commands (simulates a write-protected flash chip).
+    flash_readonly: bool,
     program_address: Option<usize>,
     flash_read: FlashRead,
     pub(crate) transfer_count: u64,
@@ -84,6 +86,7 @@ impl Fs2340Serial {
             supplied,
             flash_writes: 0,
             write_enabled: false,
+            flash_readonly: false,
             program_address: None,
             flash_read: FlashRead::OpenBus,
             transfer_count: 0,
@@ -94,6 +97,10 @@ impl Fs2340Serial {
 
     pub(crate) fn flash(&self) -> &[u8] {
         &self.flash
+    }
+
+    pub(crate) fn set_flash_readonly(&mut self, readonly: bool) {
+        self.flash_readonly = readonly;
     }
 
     /// Replace the whole contents. Returns whether the range supplied at the
@@ -114,6 +121,7 @@ impl Fs2340Serial {
     pub(crate) fn move_flash(&mut self, old: &mut Self) {
         std::mem::swap(&mut self.flash, &mut old.flash);
         self.flash_writes = old.flash_writes;
+        self.flash_readonly = old.flash_readonly;
     }
 
     pub(crate) fn attach_panel(&mut self, gpio: Arc<AtomicU16>) {
@@ -171,15 +179,19 @@ impl Fs2340Serial {
                 match opcode {
                     0x03 | 0x0b => return FlashRead::Data(address),
                     0x02 if self.write_enabled => {
-                        self.program_address = Some(address);
-                        if !rest.is_empty() {
-                            self.write_program_data(rest);
+                        if !self.flash_readonly {
+                            self.program_address = Some(address);
+                            if !rest.is_empty() {
+                                self.write_program_data(rest);
+                            }
                         }
                     }
                     0x20 if self.write_enabled => {
-                        let sector = address & !(SECTOR_SIZE - 1);
-                        self.flash[sector..sector + SECTOR_SIZE].fill(0xff);
-                        self.flash_writes += 1;
+                        if !self.flash_readonly {
+                            let sector = address & !(SECTOR_SIZE - 1);
+                            self.flash[sector..sector + SECTOR_SIZE].fill(0xff);
+                            self.flash_writes += 1;
+                        }
                         self.write_enabled = false;
                     }
                     _ => {}
