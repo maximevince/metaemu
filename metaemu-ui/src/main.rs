@@ -97,11 +97,15 @@ fn emu_loop(sh: Arc<EmuShared>) {
                             st.paused = true;
                             let pc = st.cpu.active_regs_ref().pc;
                             match r {
-                                StopReason::Breakpoint => println!("Breakpoint at {:08X}", pc),
-                                StopReason::Halt => println!("CPU halted"),
-                                StopReason::Exception(e) => println!("Exception: {:?}", e),
-                                StopReason::InvalidInstruction(i) => println!("Invalid instruction {:08X} at {:08X} (T{}) fault={:?} insn={}", i, pc, st.cpu.active_thread, st.cpu.last_fault, st.cpu.instruction_count),
-                                _ => {}
+                                StopReason::Breakpoint => eprintln!("Breakpoint at {:08X}", pc),
+                                StopReason::Halt => eprintln!("CPU halted"),
+                                StopReason::Exception(e) => eprintln!("Exception: {:?}", e),
+                                StopReason::InvalidInstruction(i) => {
+                                    let r = st.cpu.active_regs_ref();
+                                    eprintln!("Invalid instruction {:08X} at {:08X} (T{}) fault={:?} insn={}", i, pc, st.cpu.active_thread, st.cpu.last_fault, st.cpu.instruction_count);
+                                    eprintln!("  T{} D1RtP={:08X} D0.5={:08X} D0.6={:08X} D0.7={:08X} A0StP={:08X} A0FrP={:08X} A1.2={:08X}", st.cpu.active_thread, r.d1[4], r.d0[5], r.d0[6], r.d0[7], r.a0[0], r.a0[1], r.a1[2]);
+                                }
+                                other => eprintln!("CPU stop: {:?} at {:08X} (T{}) insn={}", other, pc, st.cpu.active_thread, st.cpu.instruction_count),
                             }
                             break;
                         }
@@ -240,6 +244,15 @@ impl EmulatorApp {
         let (w, h) = metaemu_core::fs2340::PANEL_SIZE;
         std::env::set_var("METAEMU_TFT", format!("{w}x{h}"));
         let cpu = metaemu_core::fs2340::load_fs2340(update, 0, 2, None)?;
+        Self::new_internal_skin(cpu, scale, skin)
+    }
+
+    /// Boot an FS2340 through the real primary loader in a full flash dump.
+    pub fn new_fs2340_boot(flash_path: &std::path::Path, scale: u32, skin: Option<SkinView>) -> anyhow::Result<Self> {
+        println!("metaemu-ui: FS2340 mode (real primary loader)");
+        let (w, h) = metaemu_core::fs2340::PANEL_SIZE;
+        std::env::set_var("METAEMU_TFT", format!("{w}x{h}"));
+        let cpu = metaemu_core::load_fs2340_boot(flash_path, 0, None)?;
         Self::new_internal_skin(cpu, scale, skin)
     }
 
@@ -1158,6 +1171,8 @@ fn main() -> anyhow::Result<()> {
     let mut product_id: Option<String> = None;
     let mut fs2340_update: Option<PathBuf> = None;
     let mut fs2340_state: Option<PathBuf> = None;
+    let mut fs2340_flash_dump: Option<PathBuf> = None;
+    let mut boot_from_flash = false;
     let mut positional: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -1181,6 +1196,10 @@ fn main() -> anyhow::Result<()> {
             match it.next() { Some(f) => fs2340_update = Some(PathBuf::from(f)), None => anyhow::bail!("--update-image needs a .isu.bin file") }
         } else if a == "--flash-state" {
             match it.next() { Some(f) => fs2340_state = Some(PathBuf::from(f)), None => anyhow::bail!("--flash-state needs a file path") }
+        } else if a == "--flash-dump" {
+            match it.next() { Some(f) => fs2340_flash_dump = Some(PathBuf::from(f)), None => anyhow::bail!("--flash-dump needs a file path") }
+        } else if a == "--boot-from-flash" {
+            boot_from_flash = true;
         } else if a == "--no-skin" {
             no_skin = true;
         } else if a == "--help" || a == "-h" {
@@ -1251,11 +1270,18 @@ fn main() -> anyhow::Result<()> {
     let fs2340_update = fs2340_update.or_else(|| {
         positional.first().map(PathBuf::from).filter(|p| metaemu_core::fs2340_image::is_fs2340_update_file(p))
     });
+    if boot_from_flash && fs2340_flash_dump.is_none() {
+        anyhow::bail!("--boot-from-flash needs --flash-dump");
+    }
     if let Some(path) = &fs2340_update {
         let update = metaemu_core::fs2340_image::UpdateImage::open(path)?;
         let st100s = update.product.ends_with("-0082");
         let skin = if no_skin || !st100s { None } else { SkinView::load_standalone("fs2340-0082.yaml")? };
-        let mut app = EmulatorApp::new_fs2340(&update, 4, skin)?;
+        let mut app = if boot_from_flash {
+            EmulatorApp::new_fs2340_boot(fs2340_flash_dump.as_deref().unwrap(), 4, skin)?
+        } else {
+            EmulatorApp::new_fs2340(&update, 4, skin)?
+        };
         if flash_readonly {
             let mut st = lock_emu(&app.emu);
             metaemu_core::fs2340::set_flash_readonly(&mut st.cpu, true)?;
@@ -1268,7 +1294,11 @@ fn main() -> anyhow::Result<()> {
         }
         app.keys.path = app.skin.as_ref().map(|s| s.path.clone());
         app.canvas.window_mut().set_title(&window_title(Some(if st100s { "Kenwood CR-ST100S" } else { &update.product })))?;
-        app.image_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        app.image_name = if boot_from_flash {
+            fs2340_flash_dump.as_deref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy().into_owned()
+        } else {
+            path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        };
         if wifi && !no_wifi {
             let forwards = net_fwd.iter().map(|r| r.parse()).collect::<anyhow::Result<Vec<_>>>()?;
             metaemu_netbridge::attach_wifi(&lock_emu(&app.emu).cpu, metaemu_netbridge::NetConfig {
@@ -1711,6 +1741,8 @@ USAGE
 
   <update.isu.bin>  an FS2340 (Venice X) update is recognised and started directly.
   --flash-state <file>  FS2340: keep the flash (settings) in this file
+  --flash-dump <file>  FS2340: full SPI flash dump (bootloader + application)
+  --boot-from-flash  FS2340: boot through the real primary loader in --flash-dump
   --flash-readonly  make the FS2340 flash chip read-only (ignore erase/program)
   --net-redirect G:H  map guest gateway port G to host 127.0.0.1:H (repeatable)
   --net-airgap  answer DNS with the gateway and drop other destinations
