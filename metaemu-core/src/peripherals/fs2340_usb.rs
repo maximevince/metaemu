@@ -20,6 +20,15 @@ const GAHBCFG: u32 = 0x008;
 const GRSTCTL: u32 = 0x010;
 const GINTSTS: u32 = 0x014;
 const GINTMSK: u32 = 0x018;
+/// Synopsys ID register: top 16 bits identify a DWC2/OTG core (0x4F54 = "OT"),
+/// low 16 bits the release. A device stack (TinyUSB's `check_dwc2`) asserts this
+/// before it touches any other register; the DFU loader never read it, so it
+/// was previously unmodeled (read as 0). The exact release on the real FS2340
+/// core is unknown (readable on hardware once we have code exec -- see the
+/// mask-ROM dump TODO); 3.10a is a plausible stand-in and only the "OT" half is
+/// checked.
+const GSNPSID: u32 = 0x040;
+const DWC2_OTG_ID: u32 = 0x4f54_310a;
 const GHWCFG2: u32 = 0x048;
 const GHWCFG3: u32 = 0x04c;
 const HFNUM: u32 = 0x408;
@@ -37,8 +46,18 @@ const HCDMA: u32 = 0x14;
 /// The number of channels on the real chip is not known. The firmware reads it
 /// from GHWCFG2, as it does the size limits below, so any value works.
 const CHANNELS: u32 = 8;
-/// GHWCFG2: channels - 1 in bits 17:14, internal DMA in bits 4:3.
-const HWCFG2: u32 = (CHANNELS - 1) << 14 | 2 << 3;
+/// Device endpoints excluding EP0, advertised in GHWCFG2 bits 13:10
+/// (`num_dev_ep`). A DWC2 device stack derives its endpoint count from this
+/// field: TinyUSB's interrupt dispatcher only services endpoints `0..=num_dev_ep`,
+/// so it must cover the CDC notification EP (1) and data EP (2). Six device
+/// endpoints (EP0 + 5) matches the controller description used by the image-B
+/// TinyUSB port and leaves headroom. Host mode ignores this field (it reads the
+/// channel count from bits 17:14), so advertising device endpoints is harmless
+/// to the host/loader path.
+const DEV_EPS_EXCL_EP0: u32 = 5;
+/// GHWCFG2: channels - 1 in bits 17:14, device endpoints in bits 13:10,
+/// internal DMA in bits 4:3.
+const HWCFG2: u32 = (CHANNELS - 1) << 14 | DEV_EPS_EXCL_EP0 << 10 | 2 << 3;
 /// GHWCFG3: 19-bit transfer size (bits 3:0) and 10-bit packet count (6:4), the
 /// widths of the HCTSIZ fields.
 const HWCFG3: u32 = 6 << 4 | 8;
@@ -330,6 +349,7 @@ impl Fs2340Usb {
     pub(crate) fn new(irq: Arc<Mutex<SystemIrqController>>) -> Self {
         let mut usb =
             Self { irq, regs: vec![0; Self::SIZE as usize / 4], device: None, frame: 0, dev: None };
+        *usb.reg(GSNPSID) = DWC2_OTG_ID;
         *usb.reg(GHWCFG2) = HWCFG2;
         *usb.reg(GHWCFG3) = HWCFG3;
         usb
@@ -728,11 +748,24 @@ impl Fs2340Usb {
 
     /// Deliver an 8-byte SETUP packet to EP0-OUT (the guest must have primed
     /// it). Mirrors a host SETUP token arriving at the device.
+    ///
+    /// In buffer-DMA mode the real DWC2 core writes each received SETUP to the
+    /// DOEPDMA0 buffer and then **advances DOEPDMA0 by 8**, so that after the
+    /// setup the register points one packet past the data just written. A DMA
+    /// device stack reads the setup at `DOEPDMA0 - 8` (DWC2 Programming Guide
+    /// v4.20a 9.1.2.1: "DOEPDMAn-8 provides the pointer to the last valid SETUP
+    /// data"; this is exactly what TinyUSB's `dcd_dwc2` does). We reproduce that
+    /// advance; without it a DMA stack reads 8 bytes below the payload and sees
+    /// a zero `wLength`. The hand-rolled loader read the setup from a buffer it
+    /// re-primes each time, so it is unaffected by the advanced register value.
     fn dev_deliver_setup(&mut self, setup: [u8; 8], memory: &mut Memory) {
-        let buf = Self::dma_buf(*self.reg(Self::ep_reg(DOEPCTL0, 0, EP_DMA)));
+        let dma_reg = Self::ep_reg(DOEPCTL0, 0, EP_DMA);
+        let ptr = *self.reg(dma_reg);
+        let buf = Self::dma_buf(ptr);
         if let Ok(s) = memory.get_slice_mut(buf, 8) {
             s.copy_from_slice(&setup);
         }
+        *self.reg(dma_reg) = ptr.wrapping_add(8);
         *self.reg(Self::ep_reg(DOEPCTL0, 0, 0)) &= !EP_ENABLE;
         *self.reg(Self::ep_reg(DOEPCTL0, 0, EP_INT)) |= SETUP_DONE | XFER_COMPL;
     }
@@ -908,7 +941,7 @@ impl Fs2340Usb {
                     self.dev_mut().host.current_bulk = None;
                     self.dev_mut().host.phase = Phase::BulkNext;
                 } else {
-                    self.dev_tick_timeout("no OUT prime for bulk write");
+                    self.dev_bulk_timeout("no OUT prime for bulk write");
                 }
             }
             Phase::BulkInWait => {
@@ -936,7 +969,7 @@ impl Fs2340Usb {
                     }
                     // else stay in BulkInWait to read the rest.
                 } else {
-                    self.dev_tick_timeout("no bulk IN data");
+                    self.dev_bulk_timeout("no bulk IN data");
                 }
             }
             Phase::Done => {}
@@ -957,6 +990,23 @@ impl Fs2340Usb {
                 eprintln!("[USBDEV] giving up: {why}");
             }
             d.host.phase = Phase::Done;
+        }
+    }
+
+    /// A bulk transaction waited too long (e.g. a drain read with nothing more
+    /// to read): drop it and move to the next bulk op rather than ending the
+    /// whole session, so a multi-step bulk sequence (drain, then echo) survives.
+    fn dev_bulk_timeout(&mut self, why: &str) {
+        let d = self.dev_mut();
+        d.host.ticks += 1;
+        if d.host.ticks == 2000 {
+            if d.trace {
+                eprintln!("[USBDEV] bulk op done ({why}); next");
+            }
+            d.host.ticks = 0;
+            d.host.current_bulk = None;
+            d.host.bulk_want = 0;
+            d.host.phase = Phase::BulkNext;
         }
     }
 

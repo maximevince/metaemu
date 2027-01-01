@@ -577,7 +577,7 @@ enum Commands {
     /// Boot an FS2340 application (directly, or through the real primary loader in a flash dump)
     RunFs2340 {
         /// Update file (.isu.bin)
-        #[arg(required_unless_present_any = ["update_image", "boot_from_flash"])]
+        #[arg(required_unless_present_any = ["update_image", "boot_from_flash", "image_b_direct"])]
         update: Option<PathBuf>,
 
         /// Older way to name the update file
@@ -614,6 +614,12 @@ enum Commands {
         /// device mode (the USB-DFU loader). Also METAEMU_TRACE_USBDEV
         #[arg(long)]
         usb_device_host: bool,
+
+        /// Load a raw image-B payload (.bin) at 0x32e40000 and run it directly,
+        /// skipping the flash loader (fast iteration on image-B code). Pair with
+        /// --usb-device-host [+ METAEMU_USB_CDC_ECHO] to test an image-B USB stack
+        #[arg(long, value_name = "BIN")]
+        image_b_direct: Option<PathBuf>,
 
         /// Save the firmware's RGB565 panel output as a PPM image
         #[arg(long, value_name = "FILE")]
@@ -735,8 +741,10 @@ fn main() -> anyhow::Result<()> {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
         }
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, boot_from_flash, flash_state, flash_readonly, usb_dir, usb_device_host, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
-            let mut cpu = if boot_from_flash {
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, boot_from_flash, flash_state, flash_readonly, usb_dir, usb_device_host, image_b_direct, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
+            let mut cpu = if let Some(bin) = &image_b_direct {
+                metaemu_core::load_fs2340_imageb_direct(bin, 0x32e4_0000, 0x32e4_0000, flash_dump.as_deref(), None)?
+            } else if boot_from_flash {
                 let flash = flash_dump.as_deref().ok_or_else(|| anyhow::anyhow!("--boot-from-flash needs --flash-dump"))?;
                 metaemu_core::load_fs2340_boot(flash, thread, None)?
             } else {
@@ -750,15 +758,12 @@ fn main() -> anyhow::Result<()> {
             // METAEMU_USB_CDC_ECHO (with --usb-device-host): also drive a
             // CDC-ACM configure + bulk echo. Value = payload text, or "1" for a
             // default. Validates an image-B CDC-ACM stack end to end.
-            let cdc_echo = std::env::var("METAEMU_USB_CDC_ECHO").ok();
+            let cdc_payload: Option<Vec<u8>> = std::env::var("METAEMU_USB_CDC_ECHO").ok().map(|v| {
+                if v.is_empty() || v == "1" { b"FS2340 CDC echo test".to_vec() } else { v.into_bytes() }
+            });
             if usb_device_host {
-                if let Some(v) = &cdc_echo {
-                    let payload = if v.is_empty() || v == "1" {
-                        b"FS2340 CDC echo test".to_vec()
-                    } else {
-                        v.as_bytes().to_vec()
-                    };
-                    metaemu_core::fs2340::drive_usb_cdc_echo(&cpu, &payload)?;
+                if let Some(payload) = &cdc_payload {
+                    metaemu_core::fs2340::drive_usb_cdc_echo(&cpu, payload)?;
                 }
             }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
@@ -792,7 +797,7 @@ fn main() -> anyhow::Result<()> {
             })?;
             if let Some(state) = &mut flash_state { state.save(&cpu)?; }
             if usb_device_host { metaemu_core::fs2340::report_usb_device_enumeration(&cpu); }
-            if usb_device_host && cdc_echo.is_some() { metaemu_core::fs2340::report_usb_cdc(&cpu); }
+            if usb_device_host { if let Some(payload) = &cdc_payload { metaemu_core::fs2340::report_usb_cdc(&cpu, payload); } }
             audio_finish(&cpu, &mut sink)?;
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {

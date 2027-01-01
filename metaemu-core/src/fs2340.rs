@@ -312,6 +312,10 @@ pub fn drive_usb_cdc_echo(cpu: &MetaCpu, payload: &[u8]) -> Result<()> {
     let mut guard = port.lock().unwrap();
     let usb = guard.as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?;
     usb.cdc_configure();
+    // Drain anything the device sends on mount (e.g. a printf banner), so the
+    // echo read below captures the echo and not the banner. The drain reads
+    // whatever is queued then times out to the next bulk op.
+    usb.cdc_bulk_in(2, 4096);
     usb.cdc_bulk_out(2, payload);
     usb.cdc_bulk_in(2, payload.len());
     Ok(())
@@ -320,7 +324,7 @@ pub fn drive_usb_cdc_echo(cpu: &MetaCpu, payload: &[u8]) -> Result<()> {
 /// Print the CDC-ACM configuration descriptor summary and the bytes the virtual
 /// host read back on the bulk IN endpoint (the echo). Returns true if anything
 /// was echoed.
-pub fn report_usb_cdc(cpu: &MetaCpu) -> bool {
+pub fn report_usb_cdc(cpu: &MetaCpu, payload: &[u8]) -> bool {
     let Some(port) = cpu.memory.get_peripheral(Fs2340Usb::BASE) else { return false };
     let guard = port.lock().unwrap();
     let Some(usb) = guard.as_any().downcast_ref::<Fs2340Usb>() else { return false };
@@ -330,12 +334,22 @@ pub fn report_usb_cdc(cpu: &MetaCpu) -> bool {
     }
     let rx = usb.cdc_received();
     if rx.is_empty() {
-        println!("[USBCDC] no bytes echoed back on the bulk IN endpoint");
-        false
-    } else {
-        println!("[USBCDC] echoed {} bytes on EP2-IN: {:?}", rx.len(), String::from_utf8_lossy(rx));
-        true
+        println!("[USBCDC] no bytes received on the bulk IN endpoint");
+        return false;
     }
+    println!("[USBCDC] received {} bytes on EP2-IN: {:?}", rx.len(), String::from_utf8_lossy(rx));
+    // The echo of `payload` arrives after any mount banner; confirm it is the
+    // tail of what we read.
+    let echoed = !payload.is_empty() && rx.ends_with(payload);
+    if echoed {
+        println!("[USBCDC] echo confirmed: device returned the {}-byte payload {:?}",
+            payload.len(), String::from_utf8_lossy(payload));
+    } else if rx.windows(payload.len().max(1)).any(|w| w == payload) {
+        println!("[USBCDC] echo confirmed (payload present in the IN stream)");
+    } else {
+        println!("[USBCDC] payload was not echoed back (got other data only)");
+    }
+    echoed
 }
 
 /// Plug a USB stick with the files of `folder` (read-only) into the front port.

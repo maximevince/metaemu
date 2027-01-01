@@ -375,6 +375,50 @@ fn write_words(memory: &mut crate::memory::Memory, addr: u32, words: &[(u32, u32
 }
 
 /// Boot the FS2340 through the real primary loader of a full SPI flash dump.
+/// Load a raw image-B payload at `load_addr` and start T0 at `entry`, skipping
+/// the flash loader entirely. For fast iteration on image-B code (e.g. the USB
+/// CDC-ACM stack) in the emulator: the full loader chain costs hundreds of
+/// millions of instructions of image-A decompression before it hands off to
+/// image B. The machine (the FS2340 RAM windows + peripherals) is built as for
+/// `load_fs2340_boot`, but the primary loader never runs; T0 enters image B's
+/// `_start` directly with the image-B stack (crt0 zeroes .bss). Pair with
+/// `attach_usb_device_host` to bring up a device-mode stack.
+pub fn load_fs2340_imageb_direct(
+    payload_path: &Path,
+    load_addr: u32,
+    entry: u32,
+    flash_path: Option<&Path>,
+    audio: Option<Arc<AudioBus>>,
+) -> Result<MetaCpu> {
+    /// Image-B stack top, as `imageb.S` / `crt0.S` set it.
+    const IMAGEB_STACK: u32 = 0x32b0_0000;
+    let payload = std::fs::read(payload_path)
+        .with_context(|| format!("reading image-B payload {}", payload_path.display()))?;
+    // A flash window is only needed so the SPI-flash peripheral is well formed;
+    // image-B USB code does not read flash. Use the dump if given, else a stub.
+    let bytes = match flash_path {
+        Some(p) => std::fs::read(p).with_context(|| format!("reading flash dump {}", p.display()))?,
+        None => vec![0u8; 0x1000],
+    };
+    let flash = FlashWindow { base: 0, bytes };
+    let (mut memory, irq) = make_memory(flash, audio)?;
+    memory.add_region(MemRegion::ram(BOOT_RAM_BASE, BOOT_RAM_SIZE, "fs2340_boot_ram".to_string()));
+    {
+        let dst = memory
+            .get_slice_mut(load_addr, payload.len())
+            .context("image-B payload load (a RAM window must cover the load address)")?;
+        dst.copy_from_slice(&payload);
+    }
+    let mut cpu = MetaCpu::new(memory, irq);
+    cpu.start_fs2340(&[(0, entry, IMAGEB_STACK)]);
+    println!(
+        "[FS2340] direct image-B load: {} bytes at {load_addr:#010x}, entry {entry:#010x}, \
+         stack {IMAGEB_STACK:#010x} (loader skipped)",
+        payload.len()
+    );
+    Ok(cpu)
+}
+
 pub fn load_fs2340_boot(flash_path: &Path, _thread: u8, audio: Option<Arc<AudioBus>>) -> Result<MetaCpu> {
     let bytes = std::fs::read(flash_path)
         .with_context(|| format!("reading FS2340 flash dump {}", flash_path.display()))?;
