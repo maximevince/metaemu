@@ -60,6 +60,9 @@ impl Peripheral for Fs2340Dma {
 
     fn write32(&mut self, address: u32, value: u32) -> Result<(), String> {
         let (index, reg) = self.location(address)?;
+        if std::env::var_os("METAEMU_TRACE_DMA").is_some() {
+            eprintln!("DMAW ch={} reg={} val={:08x}", index, reg, value);
+        }
         let channel = &mut self.channels[index];
         if reg == STATUS {
             channel.registers[STATUS] &= value;

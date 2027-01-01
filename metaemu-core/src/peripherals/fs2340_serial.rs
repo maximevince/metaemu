@@ -254,15 +254,26 @@ impl Fs2340Serial {
 impl Peripheral for Fs2340Serial {
     fn read32(&mut self, address: u32) -> Result<u32, String> {
         let index = self.index(address)?;
-        Ok(match index {
+        let val = match index {
             RX_BYTE => u32::from(self.read_flash_byte()),
             RX_WORD => u32::from_le_bytes(std::array::from_fn(|_| self.read_flash_byte())),
             _ => self.registers[index],
-        })
+        };
+        if std::env::var_os("METAEMU_TRACE_SERIAL").is_some() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 200000 && ((self.registers[0x1c/4] & (1<<20)) != 0 || (address & 0xff) == 0x1c) { eprintln!("SER R {:03x} -> {:08x}", address & 0xff, val); }
+        }
+        Ok(val)
     }
 
     fn write32(&mut self, address: u32, value: u32) -> Result<(), String> {
         let index = self.index(address)?;
+        if std::env::var_os("METAEMU_TRACE_SERIAL").is_some() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 200000 && ((self.registers[0x1c/4] & (1<<20)) != 0 || (address & 0xff) == 0x1c) { eprintln!("SER W {:03x} <- {:08x}", address & 0xff, value); }
+        }
         match index {
             ACK => {
                 self.registers[STATUS] &= !value;
