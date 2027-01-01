@@ -610,6 +610,11 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         usb_dir: Option<PathBuf>,
 
+        /// Attach a virtual USB host that enumerates the firmware running in
+        /// device mode (the USB-DFU loader). Also METAEMU_TRACE_USBDEV
+        #[arg(long)]
+        usb_device_host: bool,
+
         /// Save the firmware's RGB565 panel output as a PPM image
         #[arg(long, value_name = "FILE")]
         panel_ppm: Option<PathBuf>,
@@ -730,7 +735,7 @@ fn main() -> anyhow::Result<()> {
             let update = UpdateImage::open(&update.or(update_image).expect("clap requires one"))?;
             run_call_fs2340(update, chain, thread, call_thread, flash_dump.as_deref(), flash_state.as_deref(), at_insn)
         }
-        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, boot_from_flash, flash_state, flash_readonly, usb_dir, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
+        Commands::RunFs2340 { update, update_image, extracted: _, flash_dump, boot_from_flash, flash_state, flash_readonly, usb_dir, usb_device_host, panel_ppm, panel_dir, audio_wav, radio_iq, sdr, sdr_gain, chain, thread, max_instr, step, breakpoint, dump_regs, wifi, net_fwd, net_verbose, net_pcap, net_tap, net_airgap, net_redirect, gdb } => {
             let mut cpu = if boot_from_flash {
                 let flash = flash_dump.as_deref().ok_or_else(|| anyhow::anyhow!("--boot-from-flash needs --flash-dump"))?;
                 metaemu_core::load_fs2340_boot(flash, thread, None)?
@@ -741,6 +746,7 @@ fn main() -> anyhow::Result<()> {
             };
             if flash_readonly { metaemu_core::fs2340::set_flash_readonly(&mut cpu, true)?; }
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
+            if usb_device_host { metaemu_core::fs2340::attach_usb_device_host(&cpu)?; }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
             if let Some(address) = &sdr {
                 metaemu_core::fs2340::attach_sdr(&mut cpu, address, sdr_gain)?;

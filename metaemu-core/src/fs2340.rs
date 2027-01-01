@@ -262,6 +262,16 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
     Ok(cpu)
 }
 
+/// Attach a virtual USB host to the DWC2 core so the firmware running in
+/// device mode (the DFU loader) enumerates. Mutually exclusive with a USB
+/// stick on the same port.
+pub fn attach_usb_device_host(cpu: &MetaCpu) -> Result<()> {
+    let port = cpu.memory.get_peripheral(Fs2340Usb::BASE).context("this machine has no FS2340 USB port")?;
+    port.lock().unwrap().as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?
+        .attach_device_host();
+    Ok(())
+}
+
 /// Plug a USB stick with the files of `folder` (read-only) into the front port.
 pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
     if !folder.is_dir() {
