@@ -303,6 +303,41 @@ pub fn report_usb_device_enumeration(cpu: &MetaCpu) -> bool {
     }
 }
 
+/// When a virtual USB host is attached, also drive a CDC-ACM configuration and
+/// a bulk echo round-trip on EP2: GET_DESCRIPTOR(CONFIG), SET_CONFIGURATION, the
+/// CDC class requests, then send `payload` to the device and read it back. Use
+/// with `--usb-device-host` to validate an image-B CDC-ACM stack in the emulator.
+pub fn drive_usb_cdc_echo(cpu: &MetaCpu, payload: &[u8]) -> Result<()> {
+    let port = cpu.memory.get_peripheral(Fs2340Usb::BASE).context("this machine has no FS2340 USB port")?;
+    let mut guard = port.lock().unwrap();
+    let usb = guard.as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?;
+    usb.cdc_configure();
+    usb.cdc_bulk_out(2, payload);
+    usb.cdc_bulk_in(2, payload.len());
+    Ok(())
+}
+
+/// Print the CDC-ACM configuration descriptor summary and the bytes the virtual
+/// host read back on the bulk IN endpoint (the echo). Returns true if anything
+/// was echoed.
+pub fn report_usb_cdc(cpu: &MetaCpu) -> bool {
+    let Some(port) = cpu.memory.get_peripheral(Fs2340Usb::BASE) else { return false };
+    let guard = port.lock().unwrap();
+    let Some(usb) = guard.as_any().downcast_ref::<Fs2340Usb>() else { return false };
+    if let Some(cfg) = usb.config_descriptor() {
+        println!("[USBCDC] configuration descriptor: {} bytes, {} interface(s)",
+            cfg.len(), cfg.get(4).copied().unwrap_or(0));
+    }
+    let rx = usb.cdc_received();
+    if rx.is_empty() {
+        println!("[USBCDC] no bytes echoed back on the bulk IN endpoint");
+        false
+    } else {
+        println!("[USBCDC] echoed {} bytes on EP2-IN: {:?}", rx.len(), String::from_utf8_lossy(rx));
+        true
+    }
+}
+
 /// Plug a USB stick with the files of `folder` (read-only) into the front port.
 pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
     if !folder.is_dir() {

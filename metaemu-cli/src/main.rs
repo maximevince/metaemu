@@ -747,6 +747,20 @@ fn main() -> anyhow::Result<()> {
             if flash_readonly { metaemu_core::fs2340::set_flash_readonly(&mut cpu, true)?; }
             if let Some(folder) = &usb_dir { metaemu_core::fs2340::attach_usb_folder(&cpu, folder)?; }
             if usb_device_host { metaemu_core::fs2340::attach_usb_device_host(&cpu)?; }
+            // METAEMU_USB_CDC_ECHO (with --usb-device-host): also drive a
+            // CDC-ACM configure + bulk echo. Value = payload text, or "1" for a
+            // default. Validates an image-B CDC-ACM stack end to end.
+            let cdc_echo = std::env::var("METAEMU_USB_CDC_ECHO").ok();
+            if usb_device_host {
+                if let Some(v) = &cdc_echo {
+                    let payload = if v.is_empty() || v == "1" {
+                        b"FS2340 CDC echo test".to_vec()
+                    } else {
+                        v.as_bytes().to_vec()
+                    };
+                    metaemu_core::fs2340::drive_usb_cdc_echo(&cpu, &payload)?;
+                }
+            }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
             if let Some(address) = &sdr {
                 metaemu_core::fs2340::attach_sdr(&mut cpu, address, sdr_gain)?;
@@ -778,6 +792,7 @@ fn main() -> anyhow::Result<()> {
             })?;
             if let Some(state) = &mut flash_state { state.save(&cpu)?; }
             if usb_device_host { metaemu_core::fs2340::report_usb_device_enumeration(&cpu); }
+            if usb_device_host && cdc_echo.is_some() { metaemu_core::fs2340::report_usb_cdc(&cpu); }
             audio_finish(&cpu, &mut sink)?;
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
