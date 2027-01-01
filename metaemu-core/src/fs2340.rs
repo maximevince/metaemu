@@ -267,9 +267,40 @@ fn build(boot: &Boot, flash_dump: Option<&Path>, audio: Option<Arc<AudioBus>>) -
 /// stick on the same port.
 pub fn attach_usb_device_host(cpu: &MetaCpu) -> Result<()> {
     let port = cpu.memory.get_peripheral(Fs2340Usb::BASE).context("this machine has no FS2340 USB port")?;
-    port.lock().unwrap().as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?
-        .attach_device_host();
+    let mut guard = port.lock().unwrap();
+    let usb = guard.as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?;
+    usb.attach_device_host();
+    // Real firmware drives the DWC2 soft-connect when its USB stack is ready;
+    // hold the virtual host's bus reset until then so enumeration starts at the
+    // right moment rather than during the loader chain.
+    usb.wait_for_device_connect();
     Ok(())
+}
+
+/// Print what the virtual USB host enumerated from the device-mode firmware
+/// (the DFU loader): the device descriptor VID/PID and the product string.
+/// Returns true when a device descriptor was read.
+pub fn report_usb_device_enumeration(cpu: &MetaCpu) -> bool {
+    let Some(port) = cpu.memory.get_peripheral(Fs2340Usb::BASE) else { return false };
+    let guard = port.lock().unwrap();
+    let Some(usb) = guard.as_any().downcast_ref::<Fs2340Usb>() else { return false };
+    match (usb.device_descriptor().map(|d| d.to_vec()), usb.enumerated_vid_pid()) {
+        (Some(desc), Some((vid, pid))) => {
+            println!("[USBDEV] enumerated device: VID/PID {vid:04x}:{pid:04x} \
+                      (bLength {}, bcdUSB {:04x}){}",
+                desc.first().copied().unwrap_or(0),
+                desc.get(2..4).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0),
+                match usb.enumerated_product() {
+                    Some(p) => format!(", product \"{p}\""),
+                    None => String::new(),
+                });
+            true
+        }
+        _ => {
+            println!("[USBDEV] no device descriptor was enumerated");
+            false
+        }
+    }
 }
 
 /// Plug a USB stick with the files of `folder` (read-only) into the front port.

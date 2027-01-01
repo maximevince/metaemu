@@ -80,6 +80,72 @@ const HLE_FLASH_READ: u32 = 0xb000_0348;
 const HLE_MEMSET: u32 = 0xb000_01a0;
 const HLE_RESET_MINIM: u32 = 0xb01f_f868;
 
+// ---------------------------------------------------------------------------
+// Secondary USB-DFU loader microkernel: register-bank context-switch helpers.
+//
+// The secondary loader runs its own small META microkernel (entry 0xb0120000,
+// init 0xb01387e8, scheduler `FUN_code_b012364c`). That scheduler performs a
+// full META thread context switch. The CORE context (A0StP/A0FrP/A0.2/A0.3,
+// D0Re0/D1Re0, TXSTATUS, PC) is saved/restored by in-image code with
+// MSETL/MGETL/GETL/RTI (`FUN_code_b0138f98`/`b0139530`, which the emulator runs
+// faithfully). For the EXTENDED register banks (the rest of the data/address
+// unit register file, accumulators and DSP-RAM partitions, whose element counts
+// depend on TXMODE) it calls a table of trampolines at 0xb0146c60..0xb0146cb8
+// that tail-jump (`MOVT A0.3,#0xb18a; JUMP A0.3,0xb18a3xxx`) into a plain-META32
+// helper module the loader expects RESIDENT at 0xb18a0000. On hardware the SoC
+// mask ROM places that module with the rest of the resident image; it is NOT in
+// the SPI flash dump (0xb18a0000 reads as zero both at the fault and after a 40M
+// -instruction app boot), so its code is unavailable and these stubs INFER each
+// helper's behaviour from the scheduler call sites and the two in-image siblings
+// `FUN_code_b0146d10`/`b0146e10` (which save/restore the trigger-state registers
+// TXDEFR/TXMODE/TXENABLE, gated on bit 0x10 of the status word).
+//
+// Inferred contracts (roles PROVISIONAL until the on-chip mask ROM is dumped on
+// hardware; see EMU_DEVICE_MODE_PLAN.md "TODO: dump the on-chip mask ROM"):
+//
+//   tramp      entry       call-site shape (args: D1Ar1,D0Ar2,D1Ar3)   inferred role
+//   0xb0146c80 0xb18a3778  (ctx_ptr, status|0x40000000, buffer)        save ext. context
+//   0xb0146c90 0xb18a3910  (ctx_ptr, status,            buffer)        restore ext. context
+//   0xb0146c60 0xb18a3aa8  (count<<8, buffer)                          bulk bank transfer
+//   0xb0146c70 0xb18a3a38  (count<<8, buffer)                          bulk bank transfer
+//   0xb0146ca0 0xb18a3ae0  (count,    buffer)                          bulk bank transfer
+//   0xb0146cb0 0xb18a3a70  (count,    buffer)                          bulk bank transfer
+//
+// CONFIRMED from the call sites (FUN_code_b012364c decompile): in every call the
+// return value is DISCARDED, so the helpers run only for their side effect of
+// copying the extended register banks between the live register file and the
+// scheduler's in-RAM TCB save images; and the arg layout above. The 0x40000000
+// bit in c80's status word (vs its absence in c90's) is the scheduler's
+// save-vs-restore marker; hence the save/restore role split, which is
+// PROVISIONAL (inferred from the packing, not from the helper code).
+//
+// OBSERVED on the USB-DFU boot (METAEMU_SEC_TRACE): only c80 (0xb18a3778) and
+// c90 (0xb18a3910) are ever called, each with D1Ar3 (buffer) = 0 -- i.e. the
+// scheduler computes a ZERO extended-bank size for the loader's tasks, so even
+// on hardware these calls move no extended state. The four bulk helpers
+// (c60/c70/ca0/cb0) are NEVER reached on this path: they are only called when a
+// task has a non-zero data/address/accumulator bank count, which the DFU control
+// tasks do not. They are stubbed by inference for completeness.
+//
+// The secondary loader's tasks are plain USB/DFU control code that uses none of
+// the accumulators or DSP-RAM; the core context (SP/FP/PC/status/the main
+// data+address regs) is saved and restored by in-image code (MSETL/MGETL/GETL/
+// RTI in FUN_code_b0138f98/b0139530, run faithfully by the emulator). The stub
+// therefore returns immediately, matching the in-image siblings
+// FUN_code_b0146d10/b0146e10's exit (`MOV D0Re0,D1Ar3; MOV PC,D1RtP`): D0Re0 =
+// the buffer pointer, PC = D1RtP. That this is behaviourally exact for the DFU
+// path is validated empirically -- the real loader reaches DWC2 init and the
+// virtual host enumerates VID/PID 10a4:c252 "Test DFU device" -- NOT from the
+// helper's own (unavailable) code.
+const SEC_HLP_ENTRIES: [u32; 6] = [
+    0xb18a_3aa8, 0xb18a_3a38, 0xb18a_3778, 0xb18a_3910, 0xb18a_3ae0, 0xb18a_3a70,
+];
+
+#[inline]
+fn is_sec_hlp_pc(pc: u32) -> bool {
+    SEC_HLP_ENTRIES.contains(&pc)
+}
+
 /// State shared by the synthetic reset-ROM service hooks.
 pub(crate) struct BootRomState {
     flash: Vec<u8>,
@@ -101,7 +167,7 @@ pub(crate) fn is_rom_hle_pc(pc: u32) -> bool {
         HLE_MEMSET | HLE_CTX | HLE_TASK_NAME | HLE_VALIDATE1 | HLE_TASK_CREATE |
         HLE_QUEUE_INIT | HLE_QUEUE_PUT | HLE_QUEUE_GET | HLE_TASK_WAKE |
         HLE_IO_SETUP | HLE_ENTRY_FIX | HLE_DISPLAY | HLE_VALIDATE2 |
-        HLE_FLASH_READ | HLE_RESET_MINIM)
+        HLE_FLASH_READ | HLE_RESET_MINIM) || is_sec_hlp_pc(pc)
 }
 
 #[inline]
@@ -240,6 +306,24 @@ pub(crate) fn rom_step(cpu: &mut MetaCpu, pc: u32, t: usize) -> Result<Option<St
         }
         HLE_RESET_MINIM => {
             ret(&mut cpu.threads[t].regs, 0);
+        }
+        pc if is_sec_hlp_pc(pc) => {
+            // Secondary microkernel extended-bank context helper (resident at
+            // 0xb18a0000 on hardware; absent from the flash dump). See the
+            // SEC_HLP_ENTRIES table above for the inferred per-entry contract.
+            // The return value is discarded by every call site, so emulate the
+            // in-image siblings' exit and skip the extended-bank copy.
+            let r = &cpu.threads[t].regs;
+            if std::env::var_os("METAEMU_SEC_TRACE").is_some() {
+                let n = st.calls.get(&pc).copied().unwrap_or(0);
+                if n <= 48 {
+                    eprintln!("[SECHLP] ic={} T{} {pc:#010x} D1Ar1={:#010x} D0Ar2={:#010x} \
+                               D1Ar3={:#010x} D0Ar4={:#010x} D1RtP={:#010x}",
+                        cpu.instruction_count, t, arg1(r), arg2(r), arg3(r), arg4(r), r.d1[4]);
+                }
+            }
+            let buf = arg3(&cpu.threads[t].regs);
+            ret(&mut cpu.threads[t].regs, buf);
         }
         _ => return Ok(None),
     }
@@ -412,6 +496,25 @@ pub fn load_fs2340_boot(flash_path: &Path, _thread: u8, audio: Option<Arc<AudioB
                     cpu.instruction_count, r.a0[0], r.a0[3], r.d1[4]);
             }
         }));
+        // Reachability probes for the secondary's USB/DFU bring-up. Each prints
+        // only its first hit, so a trace shows how far init got before the
+        // scheduler idle loop (named from work/ghidra-bootloader).
+        for (pc, name) in [
+            (0xb012_aa04u32, "DFU init (b012aa04)"),
+            (0xb012_0bc0u32, "USB handler install (b0120bc0)"),
+            (0xb012_5794u32, "DFU setup/VID-PID (b0125794)"),
+            (0xb012_d48c_u32, "prime EP0-OUT (b012d48c)"),
+            (0xb012_f504u32, "USB reset/event (b012f504)"),
+            (0xb012_9b30u32, "control dispatch (b0129b30)"),
+        ] {
+            let mut seen = false;
+            cpu.add_fix_hook(pc, Box::new(move |cpu: &mut MetaCpu| {
+                if !seen {
+                    seen = true;
+                    eprintln!("[SECUSB] ic={} reached {}", cpu.instruction_count, name);
+                }
+            }));
+        }
     }
 
     // At `boot_primary_entry`'s final jump (0xb01e8810) the reset-ROM task

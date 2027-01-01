@@ -777,6 +777,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             })?;
             if let Some(state) = &mut flash_state { state.save(&cpu)?; }
+            if usb_device_host { metaemu_core::fs2340::report_usb_device_enumeration(&cpu); }
             audio_finish(&cpu, &mut sink)?;
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {

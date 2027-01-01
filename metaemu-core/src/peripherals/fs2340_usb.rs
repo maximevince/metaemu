@@ -100,6 +100,8 @@ const GNPTXFSIZ: u32 = 0x028;
 #[allow(dead_code)]
 const DCFG: u32 = 0x800;
 const DCTL: u32 = 0x804;
+/// DCTL.SftDiscon (bit 1): 1 = soft-disconnect (D+ pull-up off), 0 = connected.
+const DCTL_SFT_DISCON: u32 = 1 << 1;
 const DSTS: u32 = 0x808;
 const DIEPMSK: u32 = 0x810;
 const DOEPMSK: u32 = 0x814;
@@ -198,6 +200,14 @@ struct VirtualHost {
     dfu_data: Vec<u8>,
     ticks: u32,
     trace: bool,
+    /// When set, hold off the bus reset until the guest soft-connects (the real
+    /// loader path). Left false for the scripted-firmware tests, which expect
+    /// the reset on the first poll.
+    await_connect: bool,
+    /// The guest has soft-disconnected at least once (armed the connect edge).
+    connect_armed: bool,
+    /// The guest has soft-connected (DCTL.SftDiscon cleared after being set).
+    connected: bool,
 }
 
 impl VirtualHost {
@@ -219,6 +229,9 @@ impl VirtualHost {
             dfu_data: Vec::new(),
             ticks: 0,
             trace,
+            await_connect: false,
+            connect_armed: false,
+            connected: false,
         }
     }
 
@@ -291,6 +304,16 @@ impl Fs2340Usb {
         *self.reg(GINTMSK) |= DEV_DEFAULT_MASK;
         if trace {
             eprintln!("[USBDEV] device-mode virtual host attached");
+        }
+    }
+
+    /// Hold the virtual host's bus reset until the guest soft-connects (clears
+    /// DCTL.SftDiscon after setting it). Used on the real-loader boot path so
+    /// enumeration starts only once the secondary loader's USB stack is up; the
+    /// scripted-firmware tests leave this off and reset on the first poll.
+    pub fn wait_for_device_connect(&mut self) {
+        if let Some(d) = self.dev.as_mut() {
+            d.host.await_connect = true;
         }
     }
 
@@ -538,6 +561,24 @@ impl Fs2340Usb {
     }
 
     fn dev_write(&mut self, offset: u32, value: u32) {
+        if self.dev.as_ref().map(|d| d.trace).unwrap_or(false) {
+            eprintln!("[USBDEV] guest write off={offset:#06x} val={value:#010x}");
+        }
+        // DCTL soft-connect tracking. A DWC2 device stack signals "ready to be
+        // enumerated" by first soft-disconnecting (DCTL.SftDiscon, bit 1, set)
+        // while it programs the core, then clearing it (bit 1 = 0) to turn on
+        // the D+ pull-up. The secondary loader does exactly this during its USB
+        // bring-up (DCTL=2, ..., DCTL=0). The virtual host waits for that
+        // connect edge before driving bus reset (see `dev_host_step`).
+        if offset == DCTL {
+            if let Some(d) = self.dev.as_mut() {
+                if value & DCTL_SFT_DISCON != 0 {
+                    d.host.connect_armed = true;
+                } else if d.host.connect_armed {
+                    d.host.connected = true;
+                }
+            }
+        }
         match offset {
             // IEPINT/OEPINT are read-only summaries of DAINT; only the other
             // bits (USBRst, EnumDone, ...) are write-1-clear.
@@ -607,6 +648,14 @@ impl Fs2340Usb {
         let trace = self.dev.as_ref().map(|d| d.trace).unwrap_or(false);
         match phase {
             Phase::Reset => {
+                // Real-loader path: wait for the guest to soft-connect (finish
+                // its DWC2 device bring-up) before driving the bus reset, so the
+                // reset lands when the loader's ISR can answer it by priming
+                // EP0-OUT. Without this gate the host would reset during the
+                // primary loader (before any device code runs) and give up.
+                if self.dev.as_ref().map(|d| d.host.await_connect && !d.host.connected).unwrap_or(false) {
+                    return;
+                }
                 *self.reg(GINTSTS) |= USB_RESET;
                 if trace {
                     eprintln!("[USBDEV] bus reset");
