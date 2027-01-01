@@ -51,7 +51,12 @@ impl Fs2340Adc {
     /// ladders, which the panel code numbers 1 and 2.
     fn convert(&mut self) {
         let channel = (self.registers[CHANNEL] >> 20 & 7) as usize;
-        let sample = super::panel_adc(channel + 1).unwrap_or(IDLE_SAMPLE);
+        // A forced raw level (METAEMU_KEYS[_US] ch 1/2 = set_adc_key) wins over
+        // the discrete panel ladder, so the loader's raw key-window check (the
+        // DFU recovery combo) can be driven with exact ADC counts.
+        let sample = super::adc_key(channel + 1)
+            .or_else(|| super::panel_adc(channel + 1))
+            .unwrap_or(IDLE_SAMPLE);
         let status = &mut self.registers[STATUS];
         *status = *status & !SAMPLE_MASK | (u32::from(sample) << SAMPLE_SHIFT) & SAMPLE_MASK;
     }

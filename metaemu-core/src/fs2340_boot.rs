@@ -33,6 +33,23 @@ use crate::peripherals::fs2340_serial::FlashWindow;
 const PRIMARY_BASE: u32 = 0xb00f_4000;
 /// MiniM entry of the primary loader (`boot_primary_entry`).
 const PRIMARY_ENTRY: u32 = 0xb01e_8670;
+/// Application hand-off: `boot_primary_entry`'s final jump. On this path the
+/// loader chain-loaded the application into `0x3200_0000`.
+const APP_HANDOFF: u32 = 0xb01e_8810;
+/// Recovery-branch decision in the loader main (`FUN_code_b01e8a50`, at
+/// `GETD [0xb00f6e10]`). The loader's own key-scan (it samples the front-panel
+/// ADC ladders during boot) selects this branch when the USB-DFU combo is held;
+/// the branch reads the secondary carrier's flash offset and length from the
+/// image descriptor baked at 0xb00f6e10/0xb00f6e14 (0x3700 / 0xdc31), flash-
+/// reads the carrier, checks its CRC16 (residual `crc - 0x1d0f == 0`, table at
+/// 0xb00f6e58), decompresses it to 0xb0090000 and jumps to the secondary entry.
+const RECOVERY_DECIDE: u32 = 0xb01e_8dd0;
+/// Recovery hand-off: `SWAP PC,D1RtP` with `D1RtP = 0xb0120000`. The real
+/// primary loader has decompressed the secondary USB-DFU loader to its data
+/// storage (0xb0090000, exec-viewed at 0xb0120000) and jumps to its entry here.
+const RECOVERY_HANDOFF: u32 = 0xb01e_9174;
+/// Secondary (USB-DFU) loader entry, the target of the recovery hand-off.
+const SECONDARY_ENTRY: u32 = 0xb012_0000;
 /// Small boot RAM window covering `0xb0000000..0xb0200000` (including the
 /// primary loader's stack/data, reset block, scratch buffers and MiniM code).
 const BOOT_RAM_BASE: u32 = 0x3000_0000;
@@ -325,12 +342,84 @@ pub fn load_fs2340_boot(flash_path: &Path, _thread: u8, audio: Option<Arc<AudioB
         calls: HashMap::new(),
     }));
     cpu.fs2340_rom = Some(rom.clone());
+
+    // The recovery branch is driven by the REAL primary loader. When the USB-DFU
+    // combo is held the loader's own front-panel key-scan selects recovery at
+    // RECOVERY_DECIDE; it then reads the secondary carrier's flash offset/length
+    // from the descriptor baked into the loader image (0xb00f6e10 = 0x3700,
+    // 0xb00f6e14 = 0xdc31), flash-reads the carrier through the HLE'd reset-ROM
+    // read service, checks its CRC16 and decompresses it to 0xb0090000, all in
+    // the loader's own code. The emulator only has to make the combo reachable
+    // by the loader's ADC scan: `fs2340_adc` returns the injected METAEMU_KEYS
+    // ch1/ch2 levels (set_adc_key). Inject the DFU combo with
+    // `METAEMU_KEYS_US="0:1:220,0:2:788"` (select-press window [169,272] on ADC
+    // ch0, Mode window [730,847] on ch1; the windows are the loader's own, from
+    // the flash key-window table). No descriptor/flag patching is needed or
+    // wanted: overwriting 0xb00f6e10/0xb00f6e14 corrupts the carrier read.
+
+    // Recovery hand-off: the real primary loader has decompressed the secondary
+    // USB-DFU loader into 0xb0090000 (data storage, exec-viewed at 0xb0120000)
+    // and is about to jump to its entry (0xb0120000) with `SWAP PC,D1RtP`. Tear
+    // down the helper threads (as the app hand-off does) but do NOT attach the
+    // application key table: the secondary loader is a USB device, driven through
+    // the DWC2 core and (optionally) the attached virtual host. Let the REAL
+    // secondary loader run from here.
+    let rom_for_recovery = rom.clone();
+    cpu.add_fix_hook(RECOVERY_HANDOFF, Box::new(move |cpu: &mut MetaCpu| {
+        for i in 2..crate::NUM_HW_THREADS {
+            let th = &mut cpu.threads[i];
+            th.running = false;
+            th.halted = true;
+            th.regs.ct[0] = 0;
+            th.regs.waiting = false;
+        }
+        if let Ok(mut st) = rom_for_recovery.lock() { st.waiters.clear(); }
+        println!("[FS2340] handing off to the secondary USB-DFU loader \
+                  (entry {SECONDARY_ENTRY:#010x})");
+    }));
+
+    // Secondary-loader scheduler resume trace (opt-in): the secondary is a
+    // self-contained META microkernel. Its scheduler (FUN_code_b012364c) calls a
+    // table of trampolines at 0xb0146c60..0xb0146cb8 that jump to a plain-META32
+    // helper module the loader expects resident at 0xb18a0000 (entries 0xb18a3778
+    // etc.). That module is NOT part of the decompressed carrier nor the
+    // reconstructed primary body, and nothing in either loader writes it: on
+    // hardware the SoC mask ROM places it with the rest of the resident image,
+    // which this flash-reconstruction boot does not replicate. The first call
+    // into it therefore runs off into zero-filled RAM. Log those calls so a
+    // follow-up can source the module; also report any task resume whose target
+    // leaves the secondary code window.
+    if std::env::var_os("METAEMU_SEC_TRACE").is_some() {
+        cpu.add_fix_hook(RECOVERY_DECIDE, Box::new(|cpu: &mut MetaCpu| {
+            let off = cpu.memory.read32(0xb00f_6e10).unwrap_or(0);
+            let len = cpu.memory.read32(0xb00f_6e14).unwrap_or(0);
+            eprintln!("[SECREC] ic={} recovery selected: carrier off={off:#x} len={len:#x}",
+                cpu.instruction_count);
+        }));
+        for vpc in [0xb014_6c60u32, 0xb014_6c70, 0xb014_6c80, 0xb014_6c90, 0xb014_6ca0, 0xb014_6cb0] {
+            cpu.add_fix_hook(vpc, Box::new(move |cpu: &mut MetaCpu| {
+                let r = &cpu.threads[cpu.active_thread as usize].regs;
+                eprintln!("[SECMOD] ic={} call 0xb18a module via trampoline {vpc:#010x} from D1RtP={:#010x}",
+                    cpu.instruction_count, r.d1[4]);
+            }));
+        }
+        cpu.add_fix_hook(0xb013_9078, Box::new(move |cpu: &mut MetaCpu| {
+            let t = cpu.active_thread as usize;
+            let r = &cpu.threads[t].regs;
+            let tgt = r.d1[0];
+            if !(0xb012_0000..0xb016_2000).contains(&tgt) {
+                eprintln!("[SECRES] ic={} resume PC=D1Re0={tgt:#010x} A0StP={:#010x} A0.3={:#010x} D1RtP={:#010x}",
+                    cpu.instruction_count, r.a0[0], r.a0[3], r.d1[4]);
+            }
+        }));
+    }
+
     // At `boot_primary_entry`'s final jump (0xb01e8810) the reset-ROM task
     // host must be gone; real reset ROM tears its tasks down before handing
     // off. We ran the Master Loader on T2, so stop T2 (and any other helper
     // thread) at the handoff so the application only sees T0/T1.
     let rom_for_hook = rom.clone();
-    cpu.add_fix_hook(0xb01e_8810, Box::new(move |cpu: &mut MetaCpu| {
+    cpu.add_fix_hook(APP_HANDOFF, Box::new(move |cpu: &mut MetaCpu| {
         for i in 2..crate::NUM_HW_THREADS {
             let th = &mut cpu.threads[i];
             th.running = false;
