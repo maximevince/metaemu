@@ -352,6 +352,81 @@ pub fn report_usb_cdc(cpu: &MetaCpu, payload: &[u8]) -> bool {
     echoed
 }
 
+/// Frame an RSP command payload as `$<payload>#<csum2>` (checksum = sum of the
+/// payload bytes mod 256, two lower-case hex digits).
+fn rsp_frame(payload: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.push(b'$');
+    let mut sum: u8 = 0;
+    for &b in payload.as_bytes() {
+        out.push(b);
+        sum = sum.wrapping_add(b);
+    }
+    out.push(b'#');
+    out.extend_from_slice(format!("{sum:02x}").as_bytes());
+    out
+}
+
+/// Drive a single GDB remote-serial-protocol (RSP) command to an image-B GDB
+/// stub over the CDC-ACM data endpoint: configure the port, send `$cmd#csum` on
+/// EP2-OUT, and read the stub's reply (`+` ack then `$<payload>#csum`) on
+/// EP2-IN. Validates the image-B GDB stub (memory server) end to end. Use with
+/// `--usb-device-host` and the GDB-stub image B.
+pub fn drive_usb_cdc_gdb(cpu: &MetaCpu, cmd: &str) -> Result<()> {
+    let port = cpu.memory.get_peripheral(Fs2340Usb::BASE).context("this machine has no FS2340 USB port")?;
+    let mut guard = port.lock().unwrap();
+    let usb = guard.as_any_mut().downcast_mut::<Fs2340Usb>().context("no FS2340 USB port")?;
+    usb.cdc_configure();
+    // A `;`-separated list drives several commands in one session (e.g. a write
+    // then a read-back): each is framed, sent on EP2-OUT, and its reply read on
+    // EP2-IN. Replies concatenate in `cdc_received()`.
+    for part in cmd.split(';') {
+        usb.cdc_bulk_out(2, &rsp_frame(part));
+        // Each reply is short and checksum-terminated; a generous read with the
+        // bulk-wait timeout advancing is fine.
+        usb.cdc_bulk_in(2, 4096);
+    }
+    Ok(())
+}
+
+/// Print the raw RSP reply the virtual host read back from the image-B GDB stub
+/// and, for a memory read (`$<hexbytes>#`), decode the hex payload. Returns the
+/// decoded packet payload (between `$` and `#`) if one was found.
+pub fn report_usb_gdb(cpu: &MetaCpu) -> Option<String> {
+    let port = cpu.memory.get_peripheral(Fs2340Usb::BASE)?;
+    let guard = port.lock().unwrap();
+    let usb = guard.as_any().downcast_ref::<Fs2340Usb>()?;
+    let rx = usb.cdc_received();
+    if rx.is_empty() {
+        println!("[USBGDB] no RSP reply received on EP2-IN");
+        return None;
+    }
+    println!("[USBGDB] raw RSP reply ({} bytes): {:?}", rx.len(), String::from_utf8_lossy(rx));
+    // Extract every packet payload between a '$' and the following '#'.
+    let mut first: Option<String> = None;
+    let mut i = 0;
+    while let Some(rel) = rx[i..].iter().position(|&b| b == b'$') {
+        let start = i + rel;
+        let Some(erel) = rx[start..].iter().position(|&b| b == b'#') else { break };
+        let end = start + erel;
+        let payload = String::from_utf8_lossy(&rx[start + 1..end]).into_owned();
+        println!("[USBGDB] packet payload: {payload:?}");
+        // An even run of hex digits is a memory-read result: decode the bytes.
+        if !payload.is_empty() && payload.len() % 2 == 0
+            && payload.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let bytes: Vec<u8> = (0..payload.len())
+                .step_by(2)
+                .filter_map(|j| u8::from_str_radix(&payload[j..j + 2], 16).ok())
+                .collect();
+            println!("[USBGDB] decoded {} memory byte(s): {:02x?}", bytes.len(), bytes);
+        }
+        if first.is_none() { first = Some(payload); }
+        i = (end + 1).min(rx.len());
+    }
+    first
+}
+
 /// Plug a USB stick with the files of `folder` (read-only) into the front port.
 pub fn attach_usb_folder(cpu: &MetaCpu, folder: &Path) -> Result<()> {
     if !folder.is_dir() {

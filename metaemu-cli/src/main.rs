@@ -761,9 +761,16 @@ fn main() -> anyhow::Result<()> {
             let cdc_payload: Option<Vec<u8>> = std::env::var("METAEMU_USB_CDC_ECHO").ok().map(|v| {
                 if v.is_empty() || v == "1" { b"FS2340 CDC echo test".to_vec() } else { v.into_bytes() }
             });
+            // METAEMU_USB_CDC_GDB (with --usb-device-host): drive one GDB RSP
+            // command to an image-B GDB stub over CDC-ACM and print the reply.
+            // Value = the RSP command payload, e.g. "m32e40000,10" (read memory)
+            // or "qSupported". Validates an image-B GDB stub end to end.
+            let cdc_gdb: Option<String> = std::env::var("METAEMU_USB_CDC_GDB").ok();
             if usb_device_host {
                 if let Some(payload) = &cdc_payload {
                     metaemu_core::fs2340::drive_usb_cdc_echo(&cpu, payload)?;
+                } else if let Some(cmd) = &cdc_gdb {
+                    metaemu_core::fs2340::drive_usb_cdc_gdb(&cpu, cmd)?;
                 }
             }
             metaemu_core::fs2340::attach_radio_iq(&mut cpu, &radio_iq)?;
@@ -798,6 +805,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(state) = &mut flash_state { state.save(&cpu)?; }
             if usb_device_host { metaemu_core::fs2340::report_usb_device_enumeration(&cpu); }
             if usb_device_host { if let Some(payload) = &cdc_payload { metaemu_core::fs2340::report_usb_cdc(&cpu, payload); } }
+            if usb_device_host && cdc_gdb.is_some() { metaemu_core::fs2340::report_usb_gdb(&cpu); }
             audio_finish(&cpu, &mut sink)?;
             if let Some(path) = panel_ppm {
                 if let Some(image) = metaemu_core::fs2340::panel_ppm(&cpu) {
